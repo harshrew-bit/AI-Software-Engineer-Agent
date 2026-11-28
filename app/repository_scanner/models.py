@@ -71,10 +71,19 @@ class DiscoveredFile(BaseModel):
     skipped_reason: Optional[str] = None
 
 
+class ImportBindingInfo(BaseModel):
+    """Single ordered binding inside a Python import statement."""
+
+    binding_ordinal: int = Field(ge=0)
+    imported_name: str = Field(min_length=1)
+    local_alias: Optional[str] = None
+
+
 class ImportInfo(BaseModel):
     """Extracted Python import or from-import statement."""
 
     module: str
+    bindings: List[ImportBindingInfo] = Field(default_factory=list)
     names: List[str] = Field(default_factory=list)
     aliases: Dict[str, str] = Field(default_factory=dict)
     is_from_import: bool = False

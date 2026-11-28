@@ -1,0 +1,41 @@
+"""Repository knowledge schema package (Milestone 2B.1)."""
+
+from app.knowledge.schema import (
+    ConfigurationEntity,
+    DependencyEntity,
+    DependencySpecifier,
+    DirectoryEntity,
+    FactProvenance,
+    FileFingerprint,
+    FrameworkEntity,
+    ImportBinding,
+    ImportObservation,
+    ImportResolution,
+    InferenceProvenance,
+    KnowledgeEdge,
+    ModuleEntity,
+    RepositoryEntity,
+    RepositorySnapshot,
+    SymbolEntity,
+    TestEvidenceRecord,
+)
+
+__all__ = [
+    "ConfigurationEntity",
+    "DependencyEntity",
+    "DependencySpecifier",
+    "DirectoryEntity",
+    "FactProvenance",
+    "FileFingerprint",
+    "FrameworkEntity",
+    "ImportBinding",
+    "ImportObservation",
+    "ImportResolution",
+    "InferenceProvenance",
+    "KnowledgeEdge",
+    "ModuleEntity",
+    "RepositoryEntity",
+    "RepositorySnapshot",
+    "SymbolEntity",
+    "TestEvidenceRecord",
+]

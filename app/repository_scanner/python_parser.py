@@ -10,6 +10,7 @@ from app.repository_scanner.file_discovery import safe_read_text
 from app.repository_scanner.models import (
     ClassInfo,
     FunctionInfo,
+    ImportBindingInfo,
     ImportInfo,
     PythonModuleInfo,
     ScanWarning,
@@ -145,24 +146,39 @@ def _extract_class(
 
 
 def _extract_imports(tree: ast.Module) -> List[ImportInfo]:
-    """Extract all import and from-import statements from the module AST."""
-    imports: List[ImportInfo] = []
+    """Extract all import and from-import statements from the module AST in source order."""
+    collected: List[Tuple[int, int, ImportInfo]] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
-            for alias in node.names:
-                aliases: Dict[str, str] = {}
-                if alias.asname:
-                    aliases[alias.name] = alias.asname
-                imports.append(
+            names = [alias.name for alias in node.names]
+            aliases = {
+                alias.name: alias.asname
+                for alias in node.names
+                if alias.asname
+            }
+            bindings = [
+                ImportBindingInfo(
+                    binding_ordinal=idx,
+                    imported_name=alias.name,
+                    local_alias=alias.asname,
+                )
+                for idx, alias in enumerate(node.names)
+            ]
+            collected.append(
+                (
+                    node.lineno,
+                    getattr(node, "col_offset", 0),
                     ImportInfo(
-                        module=alias.name,
-                        names=[alias.name],
+                        module=names[0] if names else "",
+                        bindings=bindings,
+                        names=names,
                         aliases=aliases,
                         is_from_import=False,
                         level=0,
                         line_number=node.lineno,
-                    )
+                    ),
                 )
+            )
         elif isinstance(node, ast.ImportFrom):
             names = [alias.name for alias in node.names]
             aliases = {
@@ -170,19 +186,32 @@ def _extract_imports(tree: ast.Module) -> List[ImportInfo]:
                 for alias in node.names
                 if alias.asname
             }
-            imports.append(
-                ImportInfo(
-                    module=node.module or "",
-                    names=names,
-                    aliases=aliases,
-                    is_from_import=True,
-                    level=node.level,
-                    line_number=node.lineno,
+            bindings = [
+                ImportBindingInfo(
+                    binding_ordinal=idx,
+                    imported_name=alias.name,
+                    local_alias=alias.asname,
+                )
+                for idx, alias in enumerate(node.names)
+            ]
+            collected.append(
+                (
+                    node.lineno,
+                    getattr(node, "col_offset", 0),
+                    ImportInfo(
+                        module=node.module or "",
+                        bindings=bindings,
+                        names=names,
+                        aliases=aliases,
+                        is_from_import=True,
+                        level=node.level,
+                        line_number=node.lineno,
+                    ),
                 )
             )
 
-    imports.sort(key=lambda imp: (imp.line_number, imp.is_from_import, imp.module, imp.names))
-    return imports
+    collected.sort(key=lambda item: (item[0], item[1]))
+    return [item[2] for item in collected]
 
 
 def parse_python_file(

@@ -522,3 +522,106 @@ def test_framework_detection_aliases_submodules_relative_imports_and_dedup(tmp_p
     assert "Pydantic" in fw_map
     # Evidence list must not contain duplicates
     assert len(fw_map["SQLAlchemy"].evidence) == len(set(fw_map["SQLAlchemy"].evidence))
+
+
+def test_lossless_import_bindings_with_repeated_names_aliases_and_dotted_imports(tmp_path):
+    """Test ImportInfo.bindings preserves repeated names, aliases, dotted, and relative imports."""
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "pkg" / "sample.py").write_text(
+        "from pkg import a, a as b\n"
+        "from pkg import Calculator as C, helper\n"
+        "import x.y\n"
+        "import x.y as z\n"
+        "from . import foo, bar as b2\n",
+        encoding="utf-8",
+    )
+
+    result = RepositoryScanner().scan(tmp_path)
+    assert len(result.python_modules) == 1
+    imports = result.python_modules[0].imports
+    assert len(imports) == 5
+
+    # 1. from pkg import a, a as b -> lossless ordered bindings
+    imp0 = imports[0]
+    assert imp0.module == "pkg"
+    assert imp0.is_from_import is True
+    assert [(b.binding_ordinal, b.imported_name, b.local_alias) for b in imp0.bindings] == [
+        (0, "a", None),
+        (1, "a", "b"),
+    ]
+
+    # 2. from pkg import Calculator as C, helper
+    imp1 = imports[1]
+    assert [(b.binding_ordinal, b.imported_name, b.local_alias) for b in imp1.bindings] == [
+        (0, "Calculator", "C"),
+        (1, "helper", None),
+    ]
+
+    # 3. import x.y
+    imp2 = imports[2]
+    assert imp2.module == "x.y"
+    assert imp2.is_from_import is False
+    assert [(b.binding_ordinal, b.imported_name, b.local_alias) for b in imp2.bindings] == [
+        (0, "x.y", None),
+    ]
+
+    # 4. import x.y as z
+    imp3 = imports[3]
+    assert imp3.module == "x.y"
+    assert [(b.binding_ordinal, b.imported_name, b.local_alias) for b in imp3.bindings] == [
+        (0, "x.y", "z"),
+    ]
+
+    # 5. from . import foo, bar as b2
+    imp4 = imports[4]
+    assert imp4.module == ""
+    assert imp4.level == 1
+    assert imp4.is_from_import is True
+    assert [(b.binding_ordinal, b.imported_name, b.local_alias) for b in imp4.bindings] == [
+        (0, "foo", None),
+        (1, "bar", "b2"),
+    ]
+
+
+def test_statement_level_import_preservation_and_source_order(tmp_path):
+    """Test each ast.Import produces one ImportInfo with ordered bindings and source order."""
+    (tmp_path / "stmt_order.py").write_text(
+        "import z, a\n"
+        "import pkg.one, pkg.two as two\n"
+        "import x, x as y\n"
+        "import z; import a\n",
+        encoding="utf-8",
+    )
+
+    result = RepositoryScanner().scan(tmp_path)
+    imports = result.python_modules[0].imports
+    assert len(imports) == 5
+
+    # 1. import z, a -> single ImportInfo preserving source order (z then a)
+    assert imports[0].module == "z"
+    assert imports[0].names == ["z", "a"]
+    assert [(b.binding_ordinal, b.imported_name, b.local_alias) for b in imports[0].bindings] == [
+        (0, "z", None),
+        (1, "a", None),
+    ]
+
+    # 2. import pkg.one, pkg.two as two
+    assert imports[1].names == ["pkg.one", "pkg.two"]
+    assert imports[1].aliases == {"pkg.two": "two"}
+    assert [(b.binding_ordinal, b.imported_name, b.local_alias) for b in imports[1].bindings] == [
+        (0, "pkg.one", None),
+        (1, "pkg.two", "two"),
+    ]
+
+    # 3. import x, x as y -> repeated imported name preserved without loss
+    assert imports[2].names == ["x", "x"]
+    assert [(b.binding_ordinal, b.imported_name, b.local_alias) for b in imports[2].bindings] == [
+        (0, "x", None),
+        (1, "x", "y"),
+    ]
+
+    # 4 & 5. import z; import a -> same line preserves col_offset source order (z before a)
+    assert imports[3].line_number == 4
+    assert imports[3].bindings[0].imported_name == "z"
+    assert imports[4].line_number == 4
+    assert imports[4].bindings[0].imported_name == "a"

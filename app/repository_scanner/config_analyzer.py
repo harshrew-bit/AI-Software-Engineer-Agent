@@ -600,10 +600,22 @@ def detect_frameworks(
     imports_by_root: Dict[str, List[Tuple[str, int, str]]] = {}
     for mod in python_modules:
         for imp in mod.imports:
-            if imp.level > 0 or not imp.module:
+            if imp.level > 0:
                 continue
-            root = imp.module.split(".", 1)[0]
-            imports_by_root.setdefault(root, []).append((mod.file_path, imp.line_number, imp.module))
+            if imp.is_from_import:
+                if not imp.module:
+                    continue
+                root = imp.module.split(".", 1)[0]
+                imports_by_root.setdefault(root, []).append((mod.file_path, imp.line_number, imp.module))
+            else:
+                imported_mods = (
+                    [b.imported_name for b in imp.bindings]
+                    if imp.bindings
+                    else (imp.names or ([imp.module] if imp.module else []))
+                )
+                for mod_name in imported_mods:
+                    root = mod_name.split(".", 1)[0]
+                    imports_by_root.setdefault(root, []).append((mod.file_path, imp.line_number, mod_name))
 
     detections: List[FrameworkDetection] = []
     for fw_name, category, pkg_names, import_roots in _FRAMEWORK_RULES:
