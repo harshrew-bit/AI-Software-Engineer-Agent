@@ -206,7 +206,12 @@ def test_file_fingerprints_all_statuses_and_no_empty_hash_for_unreadable(tmp_pat
     try:
         cfg = ScanConfig(max_file_size_bytes=50)
         scan = RepositoryScanner(cfg).scan(tmp_path)
-        fps = compute_file_fingerprints(tmp_path, scan.files, cfg)
+        fps = compute_file_fingerprints(
+            tmp_path,
+            scan.files,
+            cfg,
+            file_identities=scan.file_identities,
+        )
         by_path = {fp.file_path: fp for fp in fps}
 
         assert by_path["ok.py"].content_status == "hashed"
@@ -242,16 +247,22 @@ def test_file_fingerprints_symlink_escape_and_mutation_rejected(tmp_path: Path):
     cfg = ScanConfig(max_file_size_bytes=50)
     scan = RepositoryScanner(cfg).scan(repo)
 
+    # Omitting required file_identities raises TypeError; None raises SnapshotConsistencyError
+    with pytest.raises(TypeError):
+        compute_file_fingerprints(repo, scan.files, cfg)  # type: ignore[call-arg]
+    with pytest.raises(SnapshotConsistencyError, match="file_identities mapping is required"):
+        compute_file_fingerprints(repo, scan.files, cfg, file_identities=None)  # type: ignore[arg-type]
+
     # Mutate size between scan and hashing
     (repo / "a.py").write_text("x = 123456\n", encoding="utf-8")
-    with pytest.raises(SnapshotConsistencyError, match="changed size"):
-        compute_file_fingerprints(repo, scan.files, cfg)
+    with pytest.raises(SnapshotConsistencyError, match="changed filesystem metadata|changed size"):
+        compute_file_fingerprints(repo, scan.files, cfg, file_identities=scan.file_identities)
 
     # Replace file with symlink escaping repo_root
     (repo / "a.py").unlink()
     (repo / "a.py").symlink_to(outside)
     with pytest.raises(SnapshotConsistencyError, match="Unsafe path"):
-        compute_file_fingerprints(repo, scan.files, cfg)
+        compute_file_fingerprints(repo, scan.files, cfg, file_identities=scan.file_identities)
 
 
 def test_content_fingerprint_determinism_and_sensitivity():
@@ -350,6 +361,7 @@ def test_file_fingerprints_same_size_mutation_replacement_and_in_read_change(tmp
     cfg = ScanConfig(max_file_size_bytes=500)
     scan = RepositoryScanner(cfg).scan(repo)
     assert "a.py" in scan.file_identities
+    assert scan.file_identities["a.py"].st_ctime_ns == target.stat().st_ctime_ns
     # Internal file_identities must not leak into RepositoryScanResult serialization
     assert "file_identities" not in scan.model_dump()
 
@@ -359,10 +371,16 @@ def test_file_fingerprints_same_size_mutation_replacement_and_in_read_change(tmp
     assert fps[0].content_status == "hashed"
     assert fps[0].file_sha256 == hashlib.sha256(b"x = 1\n").hexdigest()
 
-    # 2. Same-size content modification after scanning (same inode, same size, updated mtime)
-    orig_mtime_ns = target.stat().st_mtime_ns
+    # 2. Same-size content modification with restored mtime is detected via ctime_ns
+    orig_stat = target.stat()
     target.write_text("x = 2\n", encoding="utf-8")
-    os.utime(target, ns=(orig_mtime_ns + 1_000_000, orig_mtime_ns + 1_000_000))
+    os.utime(target, ns=(orig_stat.st_atime_ns, orig_stat.st_mtime_ns))
+    if target.stat().st_ctime_ns != scan.file_identities["a.py"].st_ctime_ns:
+        with pytest.raises(SnapshotConsistencyError, match="changed filesystem metadata"):
+            compute_file_fingerprints(repo, scan.files, cfg, file_identities=scan.file_identities)
+
+    # 2b. Same-size content modification with updated mtime is also detected
+    os.utime(target, ns=(orig_stat.st_atime_ns, orig_stat.st_mtime_ns + 1_000_000))
     with pytest.raises(SnapshotConsistencyError, match="changed filesystem metadata"):
         compute_file_fingerprints(repo, scan.files, cfg, file_identities=scan.file_identities)
 
@@ -398,6 +416,29 @@ def test_file_fingerprints_same_size_mutation_replacement_and_in_read_change(tmp
         fp_mod,
         "safe_read_bytes_with_stat",
         lambda **kwargs: (b"x = 3\n", real_stat, mutated_stat),
+    )
+    with pytest.raises(SnapshotConsistencyError, match="modified during fingerprinting read"):
+        compute_file_fingerprints(repo, scan3.files, cfg, file_identities=scan3.file_identities)
+
+    # 4b. ctime-only mutation during the fingerprint read itself
+    mutated_ctime_stat = os.stat_result(
+        (
+            real_stat.st_mode,
+            real_stat.st_ino,
+            real_stat.st_dev,
+            real_stat.st_nlink,
+            real_stat.st_uid,
+            real_stat.st_gid,
+            real_stat.st_size,
+            real_stat.st_atime,
+            real_stat.st_mtime,
+            real_stat.st_ctime + 1,
+        )
+    )
+    monkeypatch.setattr(
+        fp_mod,
+        "safe_read_bytes_with_stat",
+        lambda **kwargs: (b"x = 3\n", real_stat, mutated_ctime_stat),
     )
     with pytest.raises(SnapshotConsistencyError, match="modified during fingerprinting read"):
         compute_file_fingerprints(repo, scan3.files, cfg, file_identities=scan3.file_identities)

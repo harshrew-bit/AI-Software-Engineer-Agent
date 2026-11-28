@@ -26,6 +26,7 @@ from app.knowledge.schema import (
 from app.repository_scanner.file_discovery import (
     FileSizeExceededError,
     UnsafePathError,
+    _stat_tuple,
     safe_read_bytes_with_stat,
     safe_stat_file,
 )
@@ -127,10 +128,6 @@ _SKIPPED_STATUS_MAP = {
 }
 
 
-def _stat_tuple(st: object) -> Tuple[int, int, int, int]:
-    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)  # type: ignore[attr-defined]
-
-
 def _validate_scanned_identity(
     file_path: str,
     actual_stat: object,
@@ -141,8 +138,9 @@ def _validate_scanned_identity(
         expected.st_ino,
         expected.size_bytes,
         expected.st_mtime_ns,
+        expected.st_ctime_ns,
     )
-    if _stat_tuple(actual_stat) != expected_tuple:
+    if _stat_tuple(actual_stat) != expected_tuple:  # type: ignore[arg-type]
         raise SnapshotConsistencyError(
             f"File '{file_path}' changed filesystem metadata between scanning and hashing"
         )
@@ -152,9 +150,13 @@ def compute_file_fingerprints(
     repo_root: Path,
     discovered_files: Iterable[DiscoveredFile],
     scan_config: Optional[ScanConfig] = None,
-    file_identities: Optional[Mapping[str, ScanFileIdentity]] = None,
+    *,
+    file_identities: Mapping[str, ScanFileIdentity],
 ) -> List[FileFingerprint]:
     """Compute one FileFingerprint per DiscoveredFile reusing scanner safety checks."""
+    if file_identities is None:
+        raise SnapshotConsistencyError("file_identities mapping is required for fingerprinting")
+
     cfg = scan_config or ScanConfig()
     resolved_root = repo_root.resolve()
     fingerprints: List[FileFingerprint] = []
@@ -162,34 +164,33 @@ def compute_file_fingerprints(
     for df in sorted(discovered_files, key=lambda item: item.path):
         if df.skipped_reason is not None:
             content_status = _SKIPPED_STATUS_MAP.get(df.skipped_reason, "unreadable")
-            if file_identities is not None:
-                expected = file_identities.get(df.path)
-                if expected is None:
-                    if df.skipped_reason != "unreadable":
-                        raise SnapshotConsistencyError(
-                            f"Missing scan identity for '{df.path}' in supplied file_identities"
-                        )
-                else:
-                    try:
-                        actual_stat = safe_stat_file(
-                            repo_root=resolved_root,
-                            rel_posix=df.path,
-                            follow_symlinks=cfg.follow_symlinks,
-                        )
-                    except UnsafePathError as exc:
-                        raise SnapshotConsistencyError(
-                            f"Unsafe path encountered while validating '{df.path}': {exc}"
-                        ) from exc
-                    except OSError as exc:
-                        raise SnapshotConsistencyError(
-                            f"Skipped file '{df.path}' could not be validated consistently after scanning: {exc}"
-                        ) from exc
-                    _validate_scanned_identity(df.path, actual_stat, expected)
-                    if actual_stat.st_size != df.size_bytes:
-                        raise SnapshotConsistencyError(
-                            f"File '{df.path}' changed size between scanning ({df.size_bytes} bytes) "
-                            f"and fingerprinting ({actual_stat.st_size} bytes)"
-                        )
+            expected = file_identities.get(df.path)
+            if expected is None:
+                if df.skipped_reason != "unreadable":
+                    raise SnapshotConsistencyError(
+                        f"Missing scan identity for '{df.path}' in supplied file_identities"
+                    )
+            else:
+                try:
+                    actual_stat = safe_stat_file(
+                        repo_root=resolved_root,
+                        rel_posix=df.path,
+                        follow_symlinks=cfg.follow_symlinks,
+                    )
+                except UnsafePathError as exc:
+                    raise SnapshotConsistencyError(
+                        f"Unsafe path encountered while validating '{df.path}': {exc}"
+                    ) from exc
+                except OSError as exc:
+                    raise SnapshotConsistencyError(
+                        f"Skipped file '{df.path}' could not be validated consistently after scanning: {exc}"
+                    ) from exc
+                _validate_scanned_identity(df.path, actual_stat, expected)
+                if actual_stat.st_size != df.size_bytes:
+                    raise SnapshotConsistencyError(
+                        f"File '{df.path}' changed size between scanning ({df.size_bytes} bytes) "
+                        f"and fingerprinting ({actual_stat.st_size} bytes)"
+                    )
 
             fingerprints.append(
                 FileFingerprint(
@@ -201,7 +202,7 @@ def compute_file_fingerprints(
             )
             continue
 
-        if file_identities is not None and df.path not in file_identities:
+        if df.path not in file_identities:
             raise SnapshotConsistencyError(
                 f"Missing scan identity for '{df.path}' in supplied file_identities"
             )
@@ -231,8 +232,7 @@ def compute_file_fingerprints(
                 f"File '{df.path}' was modified during fingerprinting read"
             )
 
-        if file_identities is not None:
-            _validate_scanned_identity(df.path, st_before, file_identities[df.path])
+        _validate_scanned_identity(df.path, st_before, file_identities[df.path])
 
         if len(data) != df.size_bytes:
             raise SnapshotConsistencyError(

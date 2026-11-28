@@ -199,9 +199,9 @@ class FileSizeExceededError(OSError):
     """Raised when a file exceeds the configured maximum byte size at read time."""
 
 
-def _stat_tuple(st: os.stat_result) -> Tuple[int, int, int, int]:
-    """Return canonical (st_dev, st_ino, st_size, st_mtime_ns) tuple for identity comparison."""
-    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+def _stat_tuple(st: os.stat_result) -> Tuple[int, int, int, int, int]:
+    """Return canonical (st_dev, st_ino, st_size, st_mtime_ns, st_ctime_ns) tuple."""
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
 
 
 def _identity_from_stat(st: os.stat_result) -> ScanFileIdentity:
@@ -211,6 +211,7 @@ def _identity_from_stat(st: os.stat_result) -> ScanFileIdentity:
         st_ino=st.st_ino,
         size_bytes=st.st_size,
         st_mtime_ns=st.st_mtime_ns,
+        st_ctime_ns=st.st_ctime_ns,
     )
 
 

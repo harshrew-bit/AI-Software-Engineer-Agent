@@ -66,6 +66,7 @@ class ScanFileIdentity(BaseModel):
     st_ino: int
     size_bytes: int
     st_mtime_ns: int
+    st_ctime_ns: int
 
 
 class DiscoveredFile(BaseModel):
