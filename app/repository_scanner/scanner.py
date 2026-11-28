@@ -13,6 +13,7 @@ from app.repository_scanner.models import (
     RepositoryRootMetadata,
     RepositoryScanResult,
     ScanConfig,
+    ScanFileIdentity,
     ScanWarning,
 )
 from app.repository_scanner.python_parser import parse_python_file
@@ -35,7 +36,12 @@ class RepositoryScanner:
         resolved_root = root.resolve()
 
         # 1. File discovery
-        discovered_files, discovery_warnings = discover_files(resolved_root, self.config)
+        file_identities: Dict[str, ScanFileIdentity] = {}
+        discovered_files, discovery_warnings = discover_files(
+            resolved_root,
+            self.config,
+            out_identities=file_identities,
+        )
 
         # 2. Language statistics
         lang_counts: Dict[str, int] = {}
@@ -108,4 +114,5 @@ class RepositoryScanner:
             config_files=config_files,
             test_files=test_files,
             warnings=all_warnings,
+            file_identities=file_identities,
         )

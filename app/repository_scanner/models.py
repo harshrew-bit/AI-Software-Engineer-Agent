@@ -59,6 +59,15 @@ class ScanWarning(BaseModel):
     line_number: Optional[int] = None
 
 
+class ScanFileIdentity(BaseModel):
+    """Internal filesystem identity captured during scanning for consistency checks."""
+
+    st_dev: int
+    st_ino: int
+    size_bytes: int
+    st_mtime_ns: int
+
+
 class DiscoveredFile(BaseModel):
     """Metadata for a single file discovered inside the repository."""
 
@@ -194,3 +203,4 @@ class RepositoryScanResult(BaseModel):
     config_files: List[ConfigFileInfo] = Field(default_factory=list)
     test_files: List[str] = Field(default_factory=list)
     warnings: List[ScanWarning] = Field(default_factory=list)
+    file_identities: Dict[str, ScanFileIdentity] = Field(default_factory=dict, exclude=True)

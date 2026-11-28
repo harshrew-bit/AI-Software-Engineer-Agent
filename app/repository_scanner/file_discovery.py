@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Dict, List, Optional, Sequence, Tuple
 
-from app.repository_scanner.models import DiscoveredFile, ScanConfig, ScanWarning
+from app.repository_scanner.models import DiscoveredFile, ScanConfig, ScanFileIdentity, ScanWarning
 
 BINARY_EXTENSIONS = frozenset({
     ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".ico", ".webp", ".svgz",
@@ -199,13 +199,27 @@ class FileSizeExceededError(OSError):
     """Raised when a file exceeds the configured maximum byte size at read time."""
 
 
-def safe_read_bytes(
+def _stat_tuple(st: os.stat_result) -> Tuple[int, int, int, int]:
+    """Return canonical (st_dev, st_ino, st_size, st_mtime_ns) tuple for identity comparison."""
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+
+
+def _identity_from_stat(st: os.stat_result) -> ScanFileIdentity:
+    """Build ScanFileIdentity from an os.stat_result."""
+    return ScanFileIdentity(
+        st_dev=st.st_dev,
+        st_ino=st.st_ino,
+        size_bytes=st.st_size,
+        st_mtime_ns=st.st_mtime_ns,
+    )
+
+
+def _open_safe_fd(
     repo_root: Path,
     rel_posix: str,
-    max_bytes: int,
     follow_symlinks: bool = False,
-) -> bytes:
-    """Safely read up to max_bytes from a path inside repo_root, guarding against TOCTOU."""
+) -> int:
+    """Safely open a read-only file descriptor inside repo_root with symlink guards."""
     resolved_root = repo_root.resolve()
     candidate = resolved_root / rel_posix
     real_target = Path(os.path.realpath(candidate))
@@ -218,16 +232,40 @@ def safe_read_bytes(
     if not follow_symlinks and hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
 
-    fd = os.open(candidate, flags)
+    return os.open(candidate, flags)
+
+
+def safe_stat_file(
+    repo_root: Path,
+    rel_posix: str,
+    follow_symlinks: bool = False,
+) -> os.stat_result:
+    """Safely stat a file inside repo_root using an open file descriptor."""
+    fd = _open_safe_fd(repo_root=repo_root, rel_posix=rel_posix, follow_symlinks=follow_symlinks)
     try:
-        st = os.fstat(fd)
-        if st.st_size > max_bytes:
+        return os.fstat(fd)
+    finally:
+        os.close(fd)
+
+
+def safe_read_bytes_with_stat(
+    repo_root: Path,
+    rel_posix: str,
+    max_bytes: int,
+    follow_symlinks: bool = False,
+) -> Tuple[bytes, os.stat_result, os.stat_result]:
+    """Safely read up to max_bytes from repo_root, returning (data, st_before, st_after)."""
+    fd = _open_safe_fd(repo_root=repo_root, rel_posix=rel_posix, follow_symlinks=follow_symlinks)
+    try:
+        st_before = os.fstat(fd)
+        if st_before.st_size > max_bytes:
             raise FileSizeExceededError(
-                f"File size ({st.st_size} bytes) exceeds max_file_size_bytes ({max_bytes} bytes)"
+                f"File size ({st_before.st_size} bytes) exceeds max_file_size_bytes ({max_bytes} bytes)"
             )
         with os.fdopen(fd, "rb") as fh:
             fd = -1  # fdopen owns fd now
             data = fh.read(max_bytes + 1)
+            st_after = os.fstat(fh.fileno())
     finally:
         if fd != -1:
             os.close(fd)
@@ -236,6 +274,22 @@ def safe_read_bytes(
         raise FileSizeExceededError(
             f"File content exceeds max_file_size_bytes ({max_bytes} bytes)"
         )
+    return data, st_before, st_after
+
+
+def safe_read_bytes(
+    repo_root: Path,
+    rel_posix: str,
+    max_bytes: int,
+    follow_symlinks: bool = False,
+) -> bytes:
+    """Safely read up to max_bytes from a path inside repo_root, guarding against TOCTOU."""
+    data, _, _ = safe_read_bytes_with_stat(
+        repo_root=repo_root,
+        rel_posix=rel_posix,
+        max_bytes=max_bytes,
+        follow_symlinks=follow_symlinks,
+    )
     return data
 
 
@@ -255,37 +309,8 @@ def safe_read_text(
     return raw.decode("utf-8", errors="replace")
 
 
-def _is_binary_file(
-    repo_root: Path,
-    rel_posix: str,
-    extension: str,
-    follow_symlinks: bool = False,
-) -> bool:
-    """Determine if a file is binary by extension or inspecting its first 8 KB."""
-    if extension in BINARY_EXTENSIONS:
-        return True
-
-    resolved_root = repo_root.resolve()
-    candidate = resolved_root / rel_posix
-    real_target = Path(os.path.realpath(candidate))
-    if not real_target.is_relative_to(resolved_root):
-        raise UnsafePathError(
-            f"Path '{rel_posix}' resolves outside repository root: {real_target}"
-        )
-
-    flags = os.O_RDONLY
-    if not follow_symlinks and hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
-
-    fd = os.open(candidate, flags)
-    try:
-        with os.fdopen(fd, "rb") as fh:
-            fd = -1
-            chunk = fh.read(8192)
-    finally:
-        if fd != -1:
-            os.close(fd)
-
+def _is_binary_chunk(chunk: bytes) -> bool:
+    """Determine if a leading byte chunk represents binary content."""
     if not chunk:
         return False
 
@@ -303,9 +328,43 @@ def _is_binary_file(
     return True
 
 
+def _inspect_discovered_file(
+    repo_root: Path,
+    rel_posix: str,
+    extension: str,
+    max_bytes: int,
+    follow_symlinks: bool = False,
+) -> Tuple[int, bool, Optional[str], ScanFileIdentity]:
+    """Inspect a file using a single safely opened descriptor with before/after fstat checks."""
+    fd = _open_safe_fd(repo_root=repo_root, rel_posix=rel_posix, follow_symlinks=follow_symlinks)
+    try:
+        st_before = os.fstat(fd)
+        size_bytes = st_before.st_size
+        if size_bytes > max_bytes:
+            return size_bytes, False, "exceeds_max_size", _identity_from_stat(st_before)
+
+        if extension in BINARY_EXTENSIONS:
+            return size_bytes, True, "binary", _identity_from_stat(st_before)
+
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1  # fdopen owns fd now
+            chunk = fh.read(8192)
+            st_after = os.fstat(fh.fileno())
+    finally:
+        if fd != -1:
+            os.close(fd)
+
+    if _stat_tuple(st_before) != _stat_tuple(st_after):
+        raise OSError(f"File '{rel_posix}' identity changed during discovery read")
+
+    is_binary = _is_binary_chunk(chunk)
+    return size_bytes, is_binary, ("binary" if is_binary else None), _identity_from_stat(st_before)
+
+
 def discover_files(
     repo_root: Path,
     config: Optional[ScanConfig] = None,
+    out_identities: Optional[Dict[str, ScanFileIdentity]] = None,
 ) -> Tuple[List[DiscoveredFile], List[ScanWarning]]:
     """Deterministically discover files inside repo_root with safety guards."""
     cfg = config or ScanConfig()
@@ -410,59 +469,17 @@ def discover_files(
             if cfg.respect_gitignore and _is_ignored_by_rules(active_rules, rel_file, is_dir=False):
                 continue
 
-            try:
-                stat_res = file_path.stat()
-                size_bytes = stat_res.st_size
-            except OSError as exc:
-                warnings.append(
-                    ScanWarning(
-                        file_path=rel_file,
-                        stage="file_discovery",
-                        error_type=type(exc).__name__,
-                        message=f"Unable to stat file: {exc}",
-                    )
-                )
-                discovered.append(
-                    DiscoveredFile(
-                        path=rel_file,
-                        size_bytes=0,
-                        extension=file_path.suffix.lower(),
-                        skipped_reason="unreadable",
-                    )
-                )
-                continue
-
             ext = file_path.suffix.lower()
             language = _detect_language(rel_file, ext)
             is_test = _is_test_file(rel_file)
 
-            if size_bytes > cfg.max_file_size_bytes:
-                warnings.append(
-                    ScanWarning(
-                        file_path=rel_file,
-                        stage="file_discovery",
-                        error_type="FileTooLarge",
-                        message=(
-                            f"File size ({size_bytes} bytes) exceeds max_file_size_bytes "
-                            f"({cfg.max_file_size_bytes} bytes); skipped content parsing."
-                        ),
-                    )
-                )
-                discovered.append(
-                    DiscoveredFile(
-                        path=rel_file,
-                        size_bytes=size_bytes,
-                        extension=ext,
-                        language=language,
-                        is_test_file=is_test,
-                        skipped_reason="exceeds_max_size",
-                    )
-                )
-                continue
-
             try:
-                is_binary = _is_binary_file(
-                    resolved_root, rel_file, ext, follow_symlinks=cfg.follow_symlinks
+                size_bytes, is_binary, skipped_reason, identity = _inspect_discovered_file(
+                    resolved_root,
+                    rel_file,
+                    ext,
+                    max_bytes=cfg.max_file_size_bytes,
+                    follow_symlinks=cfg.follow_symlinks,
                 )
             except OSError as exc:
                 warnings.append(
@@ -476,7 +493,7 @@ def discover_files(
                 discovered.append(
                     DiscoveredFile(
                         path=rel_file,
-                        size_bytes=size_bytes,
+                        size_bytes=0,
                         extension=ext,
                         language=language,
                         is_test_file=is_test,
@@ -484,6 +501,22 @@ def discover_files(
                     )
                 )
                 continue
+
+            if out_identities is not None:
+                out_identities[rel_file] = identity
+
+            if skipped_reason == "exceeds_max_size":
+                warnings.append(
+                    ScanWarning(
+                        file_path=rel_file,
+                        stage="file_discovery",
+                        error_type="FileTooLarge",
+                        message=(
+                            f"File size ({size_bytes} bytes) exceeds max_file_size_bytes "
+                            f"({cfg.max_file_size_bytes} bytes); skipped content parsing."
+                        ),
+                    )
+                )
 
             discovered.append(
                 DiscoveredFile(
@@ -493,7 +526,7 @@ def discover_files(
                     language=language,
                     is_binary=is_binary,
                     is_test_file=is_test,
-                    skipped_reason="binary" if is_binary else None,
+                    skipped_reason=skipped_reason,
                 )
             )
 
