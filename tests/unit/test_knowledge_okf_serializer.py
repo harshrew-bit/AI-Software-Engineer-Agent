@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import fcntl
 import hashlib
+import importlib.util
 import json
 import os
 import shutil
 import stat
+import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -15,6 +18,7 @@ from typing import Any, Dict, List, Tuple
 
 import pytest
 import yaml
+from pydantic import ValidationError
 
 import app.knowledge.okf_serializer as okf_mod
 from app.knowledge.builder import KnowledgeGraphBuilder
@@ -35,7 +39,15 @@ from app.knowledge.okf_serializer import (
     compute_relative_link,
     validate_okf_directory,
 )
-from app.knowledge.schema import FactProvenance, InferenceProvenance, KnowledgeEdge
+from app.knowledge.schema import (
+    FactProvenance,
+    ImportBinding,
+    ImportResolution,
+    InferenceProvenance,
+    KnowledgeEdge,
+    TestEvidenceRecord,
+)
+from app.repository_scanner.models import LanguageStat
 from app.knowledge.validator import GraphValidationError
 
 
@@ -1919,3 +1931,1299 @@ def test_restore_and_verify_backup_rolls_back_on_arbitrary_exception_and_propaga
     monkeypatch.undo()
     assert out_dir.is_dir() and _snapshot_tree_bytes(out_dir) == backup_bytes
     assert not valid_backup.exists()
+
+
+def _prepare_render_context(
+    snapshot: Any,
+) -> Tuple[Any, Dict[str, str], Dict[str, List[Any]], Dict[str, List[Any]], Dict[str, List[Any]], Dict[str, List[Any]]]:
+    from collections import defaultdict
+
+    reg = okf_mod._build_registry(snapshot)
+    entity_hashes = okf_mod._compute_entity_hashes(snapshot)
+    edges_by_source: Dict[str, List[Any]] = defaultdict(list)
+    edges_by_target: Dict[str, List[Any]] = defaultdict(list)
+    for edge in sorted(snapshot.edges, key=lambda item: item.id):
+        edges_by_source[edge.source_id].append(edge)
+        edges_by_target[edge.target_id].append(edge)
+    syms_by_mod: Dict[str, List[Any]] = defaultdict(list)
+    for sym in snapshot.symbols:
+        syms_by_mod[sym.module_id].append(sym)
+    resolutions_by_mod: Dict[str, List[Any]] = defaultdict(list)
+    for res in sorted(
+        snapshot.import_resolutions,
+        key=lambda item: (item.observation_id, item.binding_ordinal),
+    ):
+        mod_id = reg.obs_owner_mod_id[res.observation_id]
+        resolutions_by_mod[mod_id].append(res)
+    return reg, entity_hashes, edges_by_source, edges_by_target, syms_by_mod, resolutions_by_mod
+
+
+def test_render_input_descriptors_determinism_canonical_projections_and_manifest_hashes(
+    tmp_path: Path,
+):
+    repo = tmp_path / "phase1_repo"
+    _create_full_okf_demo_repo(repo)
+    snapshot = KnowledgeGraphBuilder().build(repo)
+    serializer = OKFSerializer()
+
+    # Identical snapshots produce identical render-input hashes and manifest records
+    res1 = serializer.render(snapshot)
+    res2 = serializer.render(snapshot.model_copy(deep=True))
+    assert len(res1.documents) >= 5
+    for r1, r2 in zip(res1.documents, res2.documents):
+        assert r1.render_input_hash is not None
+        assert len(r1.render_input_hash) == 64
+        assert r1.render_input_hash == r2.render_input_hash
+
+    manifest_docs = {rec["doc_path"]: rec for rec in res1.manifest["documents"]}
+    for rec in res1.documents:
+        assert manifest_docs[rec.doc_path]["render_input_hash"] == rec.render_input_hash
+
+    reg, entity_hashes, edges_by_source, edges_by_target, syms_by_mod, res_by_mod = (
+        _prepare_render_context(snapshot)
+    )
+
+    # Verify canonical projection shapes for all 5 document types (snapshot_id /
+    # content_fingerprint excluded uniformly as refreshable envelope metadata)
+    repo_inputs = serializer._build_repository_render_inputs(
+        snapshot, reg=reg, entity_hashes=entity_hashes, edges_by_source=edges_by_source
+    )
+    assert repo_inputs.doc_type == "repository"
+    assert "snapshot_id" not in repo_inputs.canonical_payload
+    assert "content_fingerprint" not in repo_inputs.canonical_payload
+    assert repo_inputs.canonical_payload["entity_id"] == snapshot.repository.id
+    assert [eid for eid, _ in repo_inputs.canonical_payload["entity_content_hashes"]] == sorted(
+        eid for eid, _ in repo_inputs.entity_content_hashes
+    )
+    assert repo_inputs.render_input_hash == okf_mod._canonical_sha256(repo_inputs.canonical_payload)
+    assert repo_inputs.render_input_hash == manifest_docs["repository.md"]["render_input_hash"]
+
+    cfg = snapshot.configurations[0]
+    cfg_inputs = serializer._build_configuration_render_inputs(
+        snapshot,
+        cfg,
+        reg=reg,
+        entity_hashes=entity_hashes,
+        edges_by_source=edges_by_source,
+        edges_by_target=edges_by_target,
+    )
+    assert cfg_inputs.doc_type == "configuration"
+    assert "snapshot_id" not in cfg_inputs.canonical_payload
+    assert "content_fingerprint" not in cfg_inputs.canonical_payload
+    assert cfg_inputs.canonical_payload["entity_content_hashes"] == [[cfg.id, entity_hashes[cfg.id]]]
+    assert cfg_inputs.render_input_hash == manifest_docs[cfg_inputs.doc_path]["render_input_hash"]
+
+    dep = snapshot.dependencies[0]
+    dep_inputs = serializer._build_dependency_render_inputs(
+        snapshot, dep, reg=reg, entity_hashes=entity_hashes, edges_by_target=edges_by_target
+    )
+    assert dep_inputs.doc_type == "dependency"
+    assert "snapshot_id" not in dep_inputs.canonical_payload
+    assert "content_fingerprint" not in dep_inputs.canonical_payload
+    assert dep_inputs.canonical_payload["entity_content_hashes"] == [[dep.id, entity_hashes[dep.id]]]
+    assert dep_inputs.render_input_hash == manifest_docs[dep_inputs.doc_path]["render_input_hash"]
+
+    calc_mod = next(m for m in snapshot.modules if m.file_path == "app/calc.py")
+    mod_inputs = serializer._build_module_render_inputs(
+        snapshot,
+        calc_mod,
+        symbols=syms_by_mod[calc_mod.id],
+        resolutions=res_by_mod[calc_mod.id],
+        reg=reg,
+        entity_hashes=entity_hashes,
+        edges_by_source=edges_by_source,
+        edges_by_target=edges_by_target,
+    )
+    assert mod_inputs.doc_type == "module"
+    assert "snapshot_id" not in mod_inputs.canonical_payload
+    assert "content_fingerprint" not in mod_inputs.canonical_payload
+    assert mod_inputs.render_input_hash == manifest_docs[mod_inputs.doc_path]["render_input_hash"]
+
+    test_mod = next(m for m in snapshot.modules if m.file_path == "tests/test_calc.py")
+    test_inputs = serializer._build_module_render_inputs(
+        snapshot,
+        test_mod,
+        symbols=syms_by_mod[test_mod.id],
+        resolutions=res_by_mod[test_mod.id],
+        reg=reg,
+        entity_hashes=entity_hashes,
+        edges_by_source=edges_by_source,
+        edges_by_target=edges_by_target,
+    )
+    assert test_inputs.doc_type == "test_module"
+    assert "snapshot_id" not in test_inputs.canonical_payload
+    assert test_inputs.render_input_hash == manifest_docs[test_inputs.doc_path]["render_input_hash"]
+
+    # All 5 document types treat snapshot_id and content_fingerprint consistently as
+    # refreshable envelope metadata: excluded from render_input_hash while rendered
+    # accurately in YAML frontmatter (and repository.md summary body).
+    dirty_token = "dirty"
+    valid_dirty_snap_id = (
+        f"snap:{snapshot.repository.id}:{dirty_token}:{snapshot.content_fingerprint}:"
+        f"{snapshot.schema_version}:{snapshot.scanner_version}"
+    )
+    shifted_cases = (
+        (valid_dirty_snap_id, snapshot.content_fingerprint, True),
+        ("snap:changed-only-id", snapshot.content_fingerprint, False),
+        (snapshot.id, "e" * 64, False),
+        ("snap:changed", "f" * 64, False),
+    )
+    for new_snap_id, new_fp, run_snap_validate in shifted_cases:
+        shifted_snap = snapshot.model_copy(
+            update={"id": new_snap_id, "content_fingerprint": new_fp}
+        )
+        assert (
+            serializer._build_repository_render_inputs(
+                shifted_snap, reg=reg, entity_hashes=entity_hashes, edges_by_source=edges_by_source
+            ).render_input_hash
+            == repo_inputs.render_input_hash
+        )
+        assert (
+            serializer._build_configuration_render_inputs(
+                shifted_snap,
+                cfg,
+                reg=reg,
+                entity_hashes=entity_hashes,
+                edges_by_source=edges_by_source,
+                edges_by_target=edges_by_target,
+            ).render_input_hash
+            == cfg_inputs.render_input_hash
+        )
+        assert (
+            serializer._build_dependency_render_inputs(
+                shifted_snap, dep, reg=reg, entity_hashes=entity_hashes, edges_by_target=edges_by_target
+            ).render_input_hash
+            == dep_inputs.render_input_hash
+        )
+        assert (
+            serializer._build_module_render_inputs(
+                shifted_snap,
+                calc_mod,
+                symbols=syms_by_mod[calc_mod.id],
+                resolutions=res_by_mod[calc_mod.id],
+                reg=reg,
+                entity_hashes=entity_hashes,
+                edges_by_source=edges_by_source,
+                edges_by_target=edges_by_target,
+            ).render_input_hash
+            == mod_inputs.render_input_hash
+        )
+        assert (
+            serializer._build_module_render_inputs(
+                shifted_snap,
+                test_mod,
+                symbols=syms_by_mod[test_mod.id],
+                resolutions=res_by_mod[test_mod.id],
+                reg=reg,
+                entity_hashes=entity_hashes,
+                edges_by_source=edges_by_source,
+                edges_by_target=edges_by_target,
+            ).render_input_hash
+            == test_inputs.render_input_hash
+        )
+
+        # Full render still emits updated snapshot_id & content_fingerprint in YAML frontmatter
+        shifted_rendered = serializer.render(shifted_snap, validate=run_snap_validate)
+        assert shifted_rendered.validation.is_valid
+        shifted_manifest_docs = {
+            entry["doc_path"]: entry for entry in shifted_rendered.manifest["documents"]
+        }
+        assert set(shifted_manifest_docs.keys()) == set(manifest_docs.keys())
+        for doc_path, orig_entry in manifest_docs.items():
+            assert shifted_manifest_docs[doc_path]["render_input_hash"] == orig_entry["render_input_hash"]
+            fm, body = _parse_frontmatter(
+                shifted_rendered.rendered_files[doc_path].decode("utf-8")
+            )
+            assert fm["snapshot_id"] == new_snap_id
+            assert fm["content_fingerprint"] == new_fp
+            if fm["doc_type"] == "repository":
+                assert f"- **Snapshot ID**: `{new_snap_id}`" in body
+
+    # Direct descriptor-based renderer also emits requested snapshot_id / content_fingerprint
+    repo_rec_custom, repo_bytes_custom = serializer._render_repository_doc_from_inputs(
+        repo_inputs, snapshot_id="snap:direct", content_fingerprint="d" * 64
+    )
+    assert repo_rec_custom.render_input_hash == repo_inputs.render_input_hash
+    repo_fm_custom, repo_body_custom = _parse_frontmatter(repo_bytes_custom.decode("utf-8"))
+    assert repo_fm_custom["snapshot_id"] == "snap:direct"
+    assert repo_fm_custom["content_fingerprint"] == "d" * 64
+    assert "- **Snapshot ID**: `snap:direct`" in repo_body_custom
+
+    # Descriptor-based rendering preserves byte-for-byte output and passes validate_okf_directory
+    out_dir = tmp_path / "phase1_out"
+    exported = serializer.serialize(snapshot, out_dir)
+    assert exported.validation.is_valid
+    assert validate_okf_directory(out_dir, snapshot=snapshot).is_valid
+    for rec in exported.documents:
+        assert exported.rendered_files[rec.doc_path] == res1.rendered_files[rec.doc_path]
+
+    # Manifest validation catches invalid render_input_hash but accepts legacy manifests without it
+    bad_manifest = json.loads((out_dir / "okf_manifest.json").read_text(encoding="utf-8"))
+    bad_manifest["documents"][0]["render_input_hash"] = "not-a-sha256"
+    (out_dir / "okf_manifest.json").write_text(
+        json.dumps(bad_manifest, indent=2) + "\n", encoding="utf-8"
+    )
+    bad_rep = validate_okf_directory(out_dir, raise_on_error=False)
+    assert not bad_rep.is_valid
+    assert any("render_input_hash" in err for err in bad_rep.errors)
+
+    legacy_manifest = json.loads((out_dir / "okf_manifest.json").read_text(encoding="utf-8"))
+    for doc_entry in legacy_manifest["documents"]:
+        doc_entry.pop("render_input_hash", None)
+    (out_dir / "okf_manifest.json").write_text(
+        json.dumps(legacy_manifest, indent=2) + "\n", encoding="utf-8"
+    )
+    assert validate_okf_directory(out_dir, snapshot=snapshot, raise_on_error=False).is_valid
+
+
+def test_render_input_hash_detects_all_rendered_fields_entity_hashes_and_links(
+    tmp_path: Path,
+):
+    repo = tmp_path / "sensitivity_repo"
+    _create_full_okf_demo_repo(repo)
+    snapshot = KnowledgeGraphBuilder().build(repo)
+    serializer = OKFSerializer()
+
+    reg, entity_hashes, edges_by_source, edges_by_target, syms_by_mod, res_by_mod = (
+        _prepare_render_context(snapshot)
+    )
+
+    # --- 1. Repository field & entity_content_hashes mutations ---
+    base_repo_in = serializer._build_repository_render_inputs(
+        snapshot, reg=reg, entity_hashes=entity_hashes, edges_by_source=edges_by_source
+    )
+    repo_mutations = [
+        snapshot.model_copy(
+            update={"repository": snapshot.repository.model_copy(update={"name": "renamed-repo"})}
+        ),
+        snapshot.model_copy(
+            update={"repository": snapshot.repository.model_copy(update={"root_path": "/other/root"})}
+        ),
+        snapshot.model_copy(
+            update={"repository": snapshot.repository.model_copy(update={"remote_url": "https://example.com/x.git"})}
+        ),
+        snapshot.model_copy(
+            update={"repository": snapshot.repository.model_copy(update={"default_branch": "develop"})}
+        ),
+        snapshot.model_copy(
+            update={
+                "repository": snapshot.repository.model_copy(
+                    update={
+                        "language_stats": [
+                            LanguageStat(language="Python", file_count=99, total_bytes=12345),
+                            *snapshot.repository.language_stats[1:],
+                        ]
+                    }
+                )
+            }
+        ),
+        snapshot.model_copy(
+            update={
+                "repository": snapshot.repository.model_copy(
+                    update={
+                        "provenance": snapshot.repository.provenance.model_copy(
+                            update={"extraction_method": "manual_scan"}
+                        )
+                    }
+                )
+            }
+        ),
+        snapshot.model_copy(
+            update={
+                "directories": [
+                    snapshot.directories[0].model_copy(update={"path": "renamed_dir"}),
+                    *snapshot.directories[1:],
+                ]
+            }
+        ),
+        snapshot.model_copy(
+            update={
+                "directories": [
+                    snapshot.directories[0].model_copy(
+                        update={
+                            "provenance": snapshot.directories[0].provenance.model_copy(
+                                update={"source_file": "alt_dir"}
+                            )
+                        }
+                    ),
+                    *snapshot.directories[1:],
+                ]
+            }
+        ),
+        snapshot.model_copy(
+            update={
+                "frameworks": [
+                    snapshot.frameworks[0].model_copy(update={"name": "litestar"}),
+                    *snapshot.frameworks[1:],
+                ]
+            }
+        ),
+        snapshot.model_copy(
+            update={
+                "frameworks": [
+                    snapshot.frameworks[0].model_copy(update={"category": "cli_framework"}),
+                    *snapshot.frameworks[1:],
+                ]
+            }
+        ),
+        snapshot.model_copy(
+            update={
+                "frameworks": [
+                    snapshot.frameworks[0].model_copy(
+                        update={
+                            "provenance": snapshot.frameworks[0].provenance.model_copy(
+                                update={"confidence": "low"}
+                            )
+                        }
+                    ),
+                    *snapshot.frameworks[1:],
+                ]
+            }
+        ),
+        snapshot.model_copy(
+            update={
+                "file_inventory": [
+                    snapshot.file_inventory[0].model_copy(
+                        update={"size_bytes": snapshot.file_inventory[0].size_bytes + 10}
+                    ),
+                    *snapshot.file_inventory[1:],
+                ]
+            }
+        ),
+        snapshot.model_copy(
+            update={
+                "file_fingerprints": [
+                    snapshot.file_fingerprints[0].model_copy(
+                        update={"content_status": "skipped_oversized", "file_sha256": None}
+                    ),
+                    *snapshot.file_fingerprints[1:],
+                ]
+            }
+        ),
+    ]
+    for mutated_snap in repo_mutations:
+        mut_in = serializer._build_repository_render_inputs(
+            mutated_snap, reg=reg, entity_hashes=entity_hashes, edges_by_source=edges_by_source
+        )
+        assert mut_in.render_input_hash != base_repo_in.render_input_hash
+
+    for eid in (snapshot.repository.id, snapshot.directories[0].id, snapshot.frameworks[0].id):
+        alt_hashes = {**entity_hashes, eid: "0" * 64}
+        mut_in = serializer._build_repository_render_inputs(
+            snapshot, reg=reg, entity_hashes=alt_hashes, edges_by_source=edges_by_source
+        )
+        assert mut_in.render_input_hash != base_repo_in.render_input_hash
+
+    # --- 2. Configuration field & entity_content_hashes mutations ---
+    cfg = snapshot.configurations[0]
+    base_cfg_in = serializer._build_configuration_render_inputs(
+        snapshot,
+        cfg,
+        reg=reg,
+        entity_hashes=entity_hashes,
+        edges_by_source=edges_by_source,
+        edges_by_target=edges_by_target,
+    )
+    for cfg_update in (
+        {"file_path": "alt_pyproject.toml"},
+        {"file_type": "setup_cfg"},
+        {"project_name": "other-name"},
+        {"project_version": "9.9.9"},
+        {"requires_python": ">=3.13"},
+        {"metadata": {**cfg.metadata, "extra": True}},
+        {"provenance": cfg.provenance.model_copy(update={"extraction_method": "custom_toml"})},
+    ):
+        mut_cfg = cfg.model_copy(update=cfg_update)
+        assert (
+            serializer._build_configuration_render_inputs(
+                snapshot,
+                mut_cfg,
+                reg=reg,
+                entity_hashes=entity_hashes,
+                edges_by_source=edges_by_source,
+                edges_by_target=edges_by_target,
+            ).render_input_hash
+            != base_cfg_in.render_input_hash
+        )
+    assert (
+        serializer._build_configuration_render_inputs(
+            snapshot,
+            cfg,
+            reg=reg,
+            entity_hashes={**entity_hashes, cfg.id: "1" * 64},
+            edges_by_source=edges_by_source,
+            edges_by_target=edges_by_target,
+        ).render_input_hash
+        != base_cfg_in.render_input_hash
+    )
+
+    # --- 3. Dependency field & entity_content_hashes mutations ---
+    dep = next(
+        d
+        for d in snapshot.dependencies
+        if any(e.relation_type == "IMPORTS" for e in edges_by_target.get(d.id, ()))
+    )
+    base_dep_in = serializer._build_dependency_render_inputs(
+        snapshot, dep, reg=reg, entity_hashes=entity_hashes, edges_by_target=edges_by_target
+    )
+    for dep_update in (
+        {"normalized_name": "other-pkg"},
+        {"ecosystem": "npm"},
+        {"known_import_roots": [*dep.known_import_roots, "extra_root"]},
+        {"specifiers": [*dep.specifiers, dep.specifiers[0].model_copy(update={"specifier": ">=9.0"})]},
+        {"provenance": dep.provenance.model_copy(update={"source_file": "alt.toml"})},
+    ):
+        mut_dep = dep.model_copy(update=dep_update)
+        assert (
+            serializer._build_dependency_render_inputs(
+                snapshot,
+                mut_dep,
+                reg=reg,
+                entity_hashes=entity_hashes,
+                edges_by_target=edges_by_target,
+            ).render_input_hash
+            != base_dep_in.render_input_hash
+        )
+    assert (
+        serializer._build_dependency_render_inputs(
+            snapshot,
+            dep,
+            reg=reg,
+            entity_hashes={**entity_hashes, dep.id: "2" * 64},
+            edges_by_target=edges_by_target,
+        ).render_input_hash
+        != base_dep_in.render_input_hash
+    )
+
+    # --- 4. Module, SymbolEntity (all newly accounted fields), ImportObservation, ImportResolution ---
+    test_mod = next(m for m in snapshot.modules if m.file_path == "tests/test_calc.py")
+    test_syms = list(syms_by_mod[test_mod.id])
+    test_res = list(res_by_mod[test_mod.id])
+    base_mod_in = serializer._build_module_render_inputs(
+        snapshot,
+        test_mod,
+        symbols=test_syms,
+        resolutions=test_res,
+        reg=reg,
+        entity_hashes=entity_hashes,
+        edges_by_source=edges_by_source,
+        edges_by_target=edges_by_target,
+    )
+
+    for mod_update in (
+        {"file_path": "tests/other_test.py"},
+        {"module_name": "tests.other_test"},
+        {"language": "Python3"},
+        {"is_test_file": False},
+        {"size_bytes": test_mod.size_bytes + 1},
+        {"line_count": (test_mod.line_count or 0) + 1},
+        {"test_framework": "unittest"},
+        {"docstring": "Added module docstring"},
+        {"parse_error": "SyntaxError"},
+        {"directory_id": "dir:other"},
+        {"provenance": test_mod.provenance.model_copy(update={"extraction_method": "alt_ast"})},
+    ):
+        mut_mod = test_mod.model_copy(update=mod_update)
+        assert (
+            serializer._build_module_render_inputs(
+                snapshot,
+                mut_mod,
+                symbols=test_syms,
+                resolutions=test_res,
+                reg=reg,
+                entity_hashes=entity_hashes,
+                edges_by_source=edges_by_source,
+                edges_by_target=edges_by_target,
+            ).render_input_hash
+            != base_mod_in.render_input_hash
+        )
+
+    # Mutate every SymbolEntity field (including name, parameters, return_annotation, is_async, bases, decorators)
+    target_sym = test_syms[0]
+    sym_mutations = [
+        {"kind": "method"},
+        {"name": "renamed_sym"},
+        {"qualified_name": "Renamed.sym"},
+        {"start_line": target_sym.start_line + 1},
+        {"end_line": (target_sym.end_line or target_sym.start_line) + 5},
+        {"parent_symbol_id": test_syms[1].id},
+        {"signature": "def changed() -> None"},
+        {"parameters": [*target_sym.parameters, "extra_param"]},
+        {"return_annotation": "str"},
+        {"is_async": not bool(target_sym.is_async)},
+        {"bases": [*target_sym.bases, "BaseCls"]},
+        {"decorators": [*target_sym.decorators, "@custom_dec"]},
+        {"roles": ["test_case"]},
+        {"docstring": "Changed symbol docstring"},
+        {"provenance": target_sym.provenance.model_copy(update={"start_line": 999})},
+    ]
+    for sym_update in sym_mutations:
+        mut_sym = target_sym.model_copy(update=sym_update)
+        mut_syms = [mut_sym, *test_syms[1:]]
+        assert (
+            serializer._build_module_render_inputs(
+                snapshot,
+                test_mod,
+                symbols=mut_syms,
+                resolutions=test_res,
+                reg=reg,
+                entity_hashes=entity_hashes,
+                edges_by_source=edges_by_source,
+                edges_by_target=edges_by_target,
+            ).render_input_hash
+            != base_mod_in.render_input_hash
+        ), sym_update
+
+    # Mutate entity_content_hashes for module, symbol, and import observation
+    for eid in (test_mod.id, target_sym.id, test_mod.import_observations[0].id):
+        assert (
+            serializer._build_module_render_inputs(
+                snapshot,
+                test_mod,
+                symbols=test_syms,
+                resolutions=test_res,
+                reg=reg,
+                entity_hashes={**entity_hashes, eid: "3" * 64},
+                edges_by_source=edges_by_source,
+                edges_by_target=edges_by_target,
+            ).render_input_hash
+            != base_mod_in.render_input_hash
+        )
+
+    # Mutate ImportObservation (module, bindings, is_from_import, level, line_number, provenance) and ImportResolution
+    base_obs = test_mod.import_observations[0]
+    for obs_update in (
+        {"module": "other_pkg"},
+        {
+            "bindings": [
+                ImportBinding(binding_ordinal=0, imported_name="other_name", local_alias="alias_x")
+            ]
+        },
+        {"is_from_import": not base_obs.is_from_import},
+        {"level": base_obs.level + 1},
+        {"line_number": base_obs.line_number + 3},
+        {"provenance": base_obs.provenance.model_copy(update={"start_line": 777})},
+    ):
+        mut_obs = base_obs.model_copy(update=obs_update)
+        mut_mod_obs = test_mod.model_copy(
+            update={"import_observations": [mut_obs, *test_mod.import_observations[1:]]}
+        )
+        assert (
+            serializer._build_module_render_inputs(
+                snapshot,
+                mut_mod_obs,
+                symbols=test_syms,
+                resolutions=test_res,
+                reg=reg,
+                entity_hashes=entity_hashes,
+                edges_by_source=edges_by_source,
+                edges_by_target=edges_by_target,
+            ).render_input_hash
+            != base_mod_in.render_input_hash
+        ), obs_update
+
+    # --- Complete ImportResolution sensitivity (_resolution_projection, schema invariants, & target refs) ---
+    calc_mod = next(m for m in snapshot.modules if m.file_path == "app/calc.py")
+    calc_syms = list(syms_by_mod[calc_mod.id])
+    calc_res = list(res_by_mod[calc_mod.id])
+    base_calc_in = serializer._build_module_render_inputs(
+        snapshot,
+        calc_mod,
+        symbols=calc_syms,
+        resolutions=calc_res,
+        reg=reg,
+        entity_hashes=entity_hashes,
+        edges_by_source=edges_by_source,
+        edges_by_target=edges_by_target,
+    )
+
+    res_sym = next(r for r in test_res if r.resolved_symbol_id is not None)
+    res_mod_imp = next(
+        r for r in test_res if r.target_kind == "internal_module" and r.resolved_symbol_id is None
+    )
+    res_unres = next(r for r in test_res if r.target_kind == "unresolved")
+    res_stdlib = next(r for r in calc_res if r.target_kind == "stdlib")
+    res_ext = next(r for r in calc_res if r.target_kind == "external_dependency")
+    res_ambig = next(r for r in calc_res if r.target_kind == "ambiguous")
+
+    # Helper to replace one ImportResolution inside test_res or calc_res while keeping module consistent
+    def _replace_res(
+        res_list: List[ImportResolution], orig_res: ImportResolution, new_res: ImportResolution
+    ) -> List[ImportResolution]:
+        out = list(res_list)
+        out[out.index(orig_res)] = new_res
+        return out
+
+    # 1) resolution_id (must also exist in reg.entity_registry for anchor lookup)
+    custom_res_id = f"{res_sym.resolution_id}:alt"
+    res_id_mut = res_sym.model_copy(update={"resolution_id": custom_res_id})
+    reg_with_alt_res_id = okf_mod._RegistryState(
+        entity_registry={
+            **reg.entity_registry,
+            custom_res_id: reg.entity_registry[res_sym.resolution_id],
+        },
+        file_inventory_anchors=reg.file_inventory_anchors,
+        anchors_by_doc=reg.anchors_by_doc,
+        mod_doc_by_id=reg.mod_doc_by_id,
+        cfg_doc_by_id=reg.cfg_doc_by_id,
+        dep_doc_by_id=reg.dep_doc_by_id,
+        obs_owner_mod_id=reg.obs_owner_mod_id,
+        obs_by_id=reg.obs_by_id,
+    )
+    assert (
+        serializer._build_module_render_inputs(
+            snapshot,
+            test_mod,
+            symbols=test_syms,
+            resolutions=_replace_res(test_res, res_sym, res_id_mut),
+            reg=reg_with_alt_res_id,
+            entity_hashes=entity_hashes,
+            edges_by_source=edges_by_source,
+            edges_by_target=edges_by_target,
+        ).render_input_hash
+        != base_mod_in.render_input_hash
+    )
+
+    # 2) observation_id, binding_ordinal, imported_name, local_name, local_alias,
+    #    resolved_module_name, resolved_symbol_id, target_id, & provenance fields on test_mod
+    alt_sym_in_calc = next(s for s in calc_syms if s.id != res_sym.resolved_symbol_id)
+    alt_sym_conf = "low" if res_sym.provenance.confidence != "low" else "medium"
+    test_res_scalar_mutations: List[Tuple[ImportResolution, Dict[str, Any]]] = [
+        (res_sym, {"observation_id": test_mod.import_observations[-1].id}),
+        (res_sym, {"binding_ordinal": res_sym.binding_ordinal + 1}),
+        (res_sym, {"imported_name": "CalculatorAlt"}),
+        (res_sym, {"local_name": "local_calc_alt"}),
+        (res_sym, {"local_alias": "CalcAliasAlt"}),
+        (res_sym, {"resolved_symbol_id": alt_sym_in_calc.id}),
+        (res_sym, {"resolved_symbol_id": None}),
+        (res_sym, {"resolved_module_name": "app.other"}),
+        (res_mod_imp, {"target_id": calc_mod.id}),
+        (
+            res_unres,
+            {
+                "unresolved_reason": (
+                    "relative_out_of_bounds"
+                    if res_unres.unresolved_reason != "relative_out_of_bounds"
+                    else "dynamic_or_empty"
+                )
+            },
+        ),
+        (res_sym, {"provenance": res_sym.provenance.model_copy(update={"rule": "alt_res_rule"})}),
+        (res_sym, {"provenance": res_sym.provenance.model_copy(update={"confidence": alt_sym_conf})}),
+        (
+            res_sym,
+            {
+                "provenance": res_sym.provenance.model_copy(
+                    update={
+                        "supporting_fact_ids": [
+                            *res_sym.provenance.supporting_fact_ids,
+                            test_mod.id,
+                        ]
+                    }
+                )
+            },
+        ),
+    ]
+    for target_res, upd in test_res_scalar_mutations:
+        mutated = ImportResolution.model_validate({**target_res.model_dump(), **upd})
+        assert (
+            serializer._build_module_render_inputs(
+                snapshot,
+                test_mod,
+                symbols=test_syms,
+                resolutions=_replace_res(test_res, target_res, mutated),
+                reg=reg,
+                entity_hashes=entity_hashes,
+                edges_by_source=edges_by_source,
+                edges_by_target=edges_by_target,
+            ).render_input_hash
+            != base_mod_in.render_input_hash
+        ), (target_res.resolution_id, upd)
+
+    # 3) Coupled target_kind transitions + candidate_target_ids + external target_id on calc_mod
+    alt_dep = next(d for d in snapshot.dependencies if d.id != res_ext.target_id)
+    assert len(res_ambig.candidate_target_ids) >= 2
+    calc_res_mutations: List[Tuple[ImportResolution, Dict[str, Any]]] = [
+        # target_kind: stdlib -> unresolved (requires unresolved_reason)
+        (
+            res_stdlib,
+            {
+                "target_kind": "unresolved",
+                "unresolved_reason": "not_in_repo_or_manifests",
+            },
+        ),
+        # target_kind: external_dependency -> ambiguous (requires clearing target_id & setting candidates+reason)
+        (
+            res_ext,
+            {
+                "target_kind": "ambiguous",
+                "target_id": None,
+                "candidate_target_ids": [res_ext.target_id, alt_dep.id],
+                "unresolved_reason": "ambiguous_distribution_match",
+            },
+        ),
+        # target_id on external_dependency
+        (res_ext, {"target_id": alt_dep.id}),
+        # candidate_target_ids reorder and subset on ambiguous resolution
+        (res_ambig, {"candidate_target_ids": list(reversed(res_ambig.candidate_target_ids))}),
+        (res_ambig, {"candidate_target_ids": [res_ambig.candidate_target_ids[0]]}),
+        # resolved_module_name on stdlib resolution
+        (res_stdlib, {"resolved_module_name": "sys"}),
+    ]
+    for target_res, upd in calc_res_mutations:
+        mutated = ImportResolution.model_validate({**target_res.model_dump(), **upd})
+        assert (
+            serializer._build_module_render_inputs(
+                snapshot,
+                calc_mod,
+                symbols=calc_syms,
+                resolutions=_replace_res(calc_res, target_res, mutated),
+                reg=reg,
+                entity_hashes=entity_hashes,
+                edges_by_source=edges_by_source,
+                edges_by_target=edges_by_target,
+            ).render_input_hash
+            != base_calc_in.render_input_hash
+        ), (target_res.resolution_id, upd)
+
+    # Coupled test_mod target_kind transition: internal_module -> stdlib
+    res_sym_to_stdlib = ImportResolution.model_validate(
+        {
+            **res_sym.model_dump(),
+            "target_kind": "stdlib",
+            "target_id": None,
+            "resolved_symbol_id": None,
+        }
+    )
+    assert (
+        serializer._build_module_render_inputs(
+            snapshot,
+            test_mod,
+            symbols=test_syms,
+            resolutions=_replace_res(test_res, res_sym, res_sym_to_stdlib),
+            reg=reg,
+            entity_hashes=entity_hashes,
+            edges_by_source=edges_by_source,
+            edges_by_target=edges_by_target,
+        ).render_input_hash
+        != base_mod_in.render_input_hash
+    )
+
+    # 4) Document and verify ImportResolution schema invariants preventing independent field changes
+    invalid_resolution_cases = [
+        # target_kind='stdlib' cannot keep non-None target_id / resolved_symbol_id
+        {**res_sym.model_dump(), "target_kind": "stdlib"},
+        # target_kind='internal_module' cannot have target_id=None
+        {**res_sym.model_dump(), "target_id": None, "resolved_symbol_id": None},
+        # target_kind='external_dependency' cannot set resolved_symbol_id
+        {**res_ext.model_dump(), "resolved_symbol_id": res_sym.resolved_symbol_id},
+        # non-'ambiguous' cannot have candidate_target_ids
+        {**res_sym.model_dump(), "candidate_target_ids": [calc_mod.id]},
+        # 'ambiguous' cannot drop candidate_target_ids or change unresolved_reason
+        {**res_ambig.model_dump(), "candidate_target_ids": []},
+        {**res_ambig.model_dump(), "unresolved_reason": "not_in_repo_or_manifests"},
+        # 'unresolved' requires unresolved_reason != 'ambiguous_distribution_match'
+        {**res_unres.model_dump(), "unresolved_reason": None},
+        {**res_unres.model_dump(), "unresolved_reason": "ambiguous_distribution_match"},
+    ]
+    for bad_payload in invalid_resolution_cases:
+        with pytest.raises(ValidationError):
+            ImportResolution.model_validate(bad_payload)
+
+    # 5) Shifting ImportResolution own anchor, resolved target doc_path/anchor, or candidate refs
+    for shift_entity_id, new_target in (
+        (
+            res_sym.resolution_id,
+            okf_mod.EntityTarget(doc_path=reg.mod_doc_by_id[test_mod.id], anchor="#res-shifted"),
+        ),
+        (
+            res_sym.resolved_symbol_id,
+            okf_mod.EntityTarget(
+                doc_path="modules/app_calc_py__shifted-sym.md",
+                anchor=reg.entity_registry[res_sym.resolved_symbol_id].anchor,
+            ),
+        ),
+        (
+            res_sym.resolved_symbol_id,
+            okf_mod.EntityTarget(
+                doc_path=reg.entity_registry[res_sym.resolved_symbol_id].doc_path,
+                anchor="#sym-shifted-anchor",
+            ),
+        ),
+        (
+            res_mod_imp.target_id,
+            okf_mod.EntityTarget(doc_path="modules/app_other_py__shifted.md", anchor=None),
+        ),
+        (
+            res_mod_imp.target_id,
+            okf_mod.EntityTarget(
+                doc_path=reg.entity_registry[res_mod_imp.target_id].doc_path,
+                anchor="#mod-shifted-anchor",
+            ),
+        ),
+    ):
+        assert shift_entity_id is not None
+        shifted_res_reg = okf_mod._RegistryState(
+            entity_registry={**reg.entity_registry, shift_entity_id: new_target},
+            file_inventory_anchors=reg.file_inventory_anchors,
+            anchors_by_doc=reg.anchors_by_doc,
+            mod_doc_by_id=reg.mod_doc_by_id,
+            cfg_doc_by_id=reg.cfg_doc_by_id,
+            dep_doc_by_id=reg.dep_doc_by_id,
+            obs_owner_mod_id=reg.obs_owner_mod_id,
+            obs_by_id=reg.obs_by_id,
+        )
+        assert (
+            serializer._build_module_render_inputs(
+                snapshot,
+                test_mod,
+                symbols=test_syms,
+                resolutions=test_res,
+                reg=shifted_res_reg,
+                entity_hashes=entity_hashes,
+                edges_by_source=edges_by_source,
+                edges_by_target=edges_by_target,
+            ).render_input_hash
+            != base_mod_in.render_input_hash
+        )
+
+    cand_id = res_ambig.candidate_target_ids[0]
+    for cand_target in (
+        okf_mod.EntityTarget(doc_path="dependencies/shifted_cand.md", anchor=None),
+        okf_mod.EntityTarget(
+            doc_path=reg.entity_registry[cand_id].doc_path, anchor="#cand-shifted"
+        ),
+    ):
+        shifted_cand_reg = okf_mod._RegistryState(
+            entity_registry={**reg.entity_registry, cand_id: cand_target},
+            file_inventory_anchors=reg.file_inventory_anchors,
+            anchors_by_doc=reg.anchors_by_doc,
+            mod_doc_by_id=reg.mod_doc_by_id,
+            cfg_doc_by_id=reg.cfg_doc_by_id,
+            dep_doc_by_id=reg.dep_doc_by_id,
+            obs_owner_mod_id=reg.obs_owner_mod_id,
+            obs_by_id=reg.obs_by_id,
+        )
+        assert (
+            serializer._build_module_render_inputs(
+                snapshot,
+                calc_mod,
+                symbols=calc_syms,
+                resolutions=calc_res,
+                reg=shifted_cand_reg,
+                entity_hashes=entity_hashes,
+                edges_by_source=edges_by_source,
+                edges_by_target=edges_by_target,
+            ).render_input_hash
+            != base_calc_in.render_input_hash
+        )
+
+    # --- 5. Relationship metadata, TESTS evidence records, supporting_fact_ids, provenance, & target-ref shifts ---
+    mut_edges_by_source = {k: list(v) for k, v in edges_by_source.items()}
+    first_imp_edge = next(
+        e for e in mut_edges_by_source[test_mod.id] if e.relation_type == "IMPORTS"
+    )
+    idx = mut_edges_by_source[test_mod.id].index(first_imp_edge)
+    for imp_edge_update in (
+        {"metadata": {**first_imp_edge.metadata, "line_number": first_imp_edge.metadata["line_number"] + 1}},
+        {
+            "provenance": first_imp_edge.provenance.model_copy(
+                update={
+                    "confidence": "medium",
+                }
+            )
+        },
+        {
+            "provenance": first_imp_edge.provenance.model_copy(
+                update={
+                    "supporting_fact_ids": [
+                        *first_imp_edge.provenance.supporting_fact_ids,
+                        test_mod.import_observations[0].id,
+                    ]
+                }
+            )
+        },
+    ):
+        edge_copy = first_imp_edge.model_copy(update=imp_edge_update)
+        mut_edges_by_source[test_mod.id][idx] = edge_copy
+        assert (
+            serializer._build_module_render_inputs(
+                snapshot,
+                test_mod,
+                symbols=test_syms,
+                resolutions=test_res,
+                reg=reg,
+                entity_hashes=entity_hashes,
+                edges_by_source=mut_edges_by_source,
+                edges_by_target=edges_by_target,
+            ).render_input_hash
+            != base_mod_in.render_input_hash
+        ), imp_edge_update
+    mut_edges_by_source[test_mod.id][idx] = first_imp_edge
+
+    # TESTS edge metadata (TestEvidenceRecord fields) & supporting_fact_ids
+    test_case_sym = next(s for s in test_syms if "test_case" in s.roles)
+    first_tests_edge = next(
+        e for e in mut_edges_by_source[test_case_sym.id] if e.relation_type == "TESTS"
+    )
+    t_idx = mut_edges_by_source[test_case_sym.id].index(first_tests_edge)
+    orig_ev = first_tests_edge.metadata["evidence_records"][0]
+    alt_obs_id = test_mod.import_observations[0].id
+    for ev_update in (
+        {"evidence_type": "call_and_import"},
+        {"import_observation_id": alt_obs_id},
+        {"rule": "custom_test_rule"},
+        {"confidence": "medium"},
+        {"supporting_fact_ids": [orig_ev.supporting_fact_ids[0]]},
+    ):
+        mut_ev = orig_ev.model_copy(update=ev_update)
+        mut_tests_edge = first_tests_edge.model_copy(
+            update={"metadata": {**first_tests_edge.metadata, "evidence_records": [mut_ev]}}
+        )
+        mut_edges_by_source[test_case_sym.id][t_idx] = mut_tests_edge
+        assert (
+            serializer._build_module_render_inputs(
+                snapshot,
+                test_mod,
+                symbols=test_syms,
+                resolutions=test_res,
+                reg=reg,
+                entity_hashes=entity_hashes,
+                edges_by_source=mut_edges_by_source,
+                edges_by_target=edges_by_target,
+            ).render_input_hash
+            != base_mod_in.render_input_hash
+        ), ev_update
+    mut_edges_by_source[test_case_sym.id][t_idx] = first_tests_edge
+
+    # CONTAINS & DECLARES edge metadata on repository and configuration docs
+    repo_contains_edge = next(
+        e for e in mut_edges_by_source[snapshot.repository.id] if e.relation_type == "CONTAINS"
+    )
+    rc_idx = mut_edges_by_source[snapshot.repository.id].index(repo_contains_edge)
+    mut_edges_by_source[snapshot.repository.id][rc_idx] = repo_contains_edge.model_copy(
+        update={"metadata": {"path": "alt/path"}}
+    )
+    assert (
+        serializer._build_repository_render_inputs(
+            snapshot,
+            reg=reg,
+            entity_hashes=entity_hashes,
+            edges_by_source=mut_edges_by_source,
+        ).render_input_hash
+        != base_repo_in.render_input_hash
+    )
+    mut_edges_by_source[snapshot.repository.id][rc_idx] = repo_contains_edge
+
+    cfg_decl_edge = next(
+        e for e in mut_edges_by_source[cfg.id] if e.relation_type == "DECLARES"
+    )
+    cd_idx = mut_edges_by_source[cfg.id].index(cfg_decl_edge)
+    mut_edges_by_source[cfg.id][cd_idx] = cfg_decl_edge.model_copy(
+        update={"metadata": {"declarations": [{"group": "dev", "specifier": ">=2.0"}]}}
+    )
+    assert (
+        serializer._build_configuration_render_inputs(
+            snapshot,
+            cfg,
+            reg=reg,
+            entity_hashes=entity_hashes,
+            edges_by_source=mut_edges_by_source,
+            edges_by_target=edges_by_target,
+        ).render_input_hash
+        != base_cfg_in.render_input_hash
+    )
+    mut_edges_by_source[cfg.id][cd_idx] = cfg_decl_edge
+
+    # USES_FRAMEWORK supporting_fact_ids on repository.md
+    fw_edge = next(
+        e for e in mut_edges_by_source[snapshot.repository.id] if e.relation_type == "USES_FRAMEWORK"
+    )
+    fw_idx = mut_edges_by_source[snapshot.repository.id].index(fw_edge)
+    mut_edges_by_source[snapshot.repository.id][fw_idx] = fw_edge.model_copy(
+        update={
+            "provenance": fw_edge.provenance.model_copy(
+                update={
+                    "supporting_fact_ids": [
+                        *fw_edge.provenance.supporting_fact_ids,
+                        snapshot.dependencies[0].id,
+                    ]
+                }
+            )
+        }
+    )
+    assert (
+        serializer._build_repository_render_inputs(
+            snapshot,
+            reg=reg,
+            entity_hashes=entity_hashes,
+            edges_by_source=mut_edges_by_source,
+        ).render_input_hash
+        != base_repo_in.render_input_hash
+    )
+    mut_edges_by_source[snapshot.repository.id][fw_idx] = fw_edge
+
+    # Shifting target doc_path in entity_registry (without changing edge IDs or entity fields) changes hash
+    shifted_reg = okf_mod._RegistryState(
+        entity_registry={
+            **reg.entity_registry,
+            calc_mod.id: okf_mod.EntityTarget(
+                doc_path="modules/app_calc_py__shifted-dup2.md", anchor=None
+            ),
+        },
+        file_inventory_anchors=reg.file_inventory_anchors,
+        anchors_by_doc=reg.anchors_by_doc,
+        mod_doc_by_id=reg.mod_doc_by_id,
+        cfg_doc_by_id=reg.cfg_doc_by_id,
+        dep_doc_by_id=reg.dep_doc_by_id,
+        obs_owner_mod_id=reg.obs_owner_mod_id,
+        obs_by_id=reg.obs_by_id,
+    )
+    assert (
+        serializer._build_module_render_inputs(
+            snapshot,
+            test_mod,
+            symbols=test_syms,
+            resolutions=test_res,
+            reg=shifted_reg,
+            entity_hashes=entity_hashes,
+            edges_by_source=edges_by_source,
+            edges_by_target=edges_by_target,
+        ).render_input_hash
+        != base_mod_in.render_input_hash
+    )
+
+
+def test_render_input_ordering_and_determinism(tmp_path: Path):
+    repo = tmp_path / "order_repo"
+    _create_full_okf_demo_repo(repo)
+    snapshot = KnowledgeGraphBuilder().build(repo)
+    serializer = OKFSerializer()
+
+    baseline = serializer.render(snapshot, validate=True)
+    baseline_hashes = {rec.doc_path: rec.render_input_hash for rec in baseline.documents}
+
+    # 1. Reordering semantically unordered snapshot collections must not alter hashes or rendered bytes
+    reordered_snap = snapshot.model_copy(
+        update={
+            "directories": list(reversed(snapshot.directories)),
+            "configurations": list(reversed(snapshot.configurations)),
+            "dependencies": list(reversed(snapshot.dependencies)),
+            "frameworks": list(reversed(snapshot.frameworks)),
+            "modules": list(reversed(snapshot.modules)),
+            "file_inventory": list(reversed(snapshot.file_inventory)),
+            "file_fingerprints": list(reversed(snapshot.file_fingerprints)),
+            "import_resolutions": list(reversed(snapshot.import_resolutions)),
+            "edges": list(reversed(snapshot.edges)),
+        }
+    )
+    # render(validate=False) because validate_repository_snapshot enforces canonical list ordering
+    reordered_res = serializer.render(reordered_snap, validate=False)
+    reordered_hashes = {rec.doc_path: rec.render_input_hash for rec in reordered_res.documents}
+    assert reordered_hashes == baseline_hashes
+    assert reordered_res.rendered_files == baseline.rendered_files
+
+    # 2. Semantically significant ordering MUST be preserved and alter render_input_hash
+    reg, entity_hashes, edges_by_source, edges_by_target, syms_by_mod, res_by_mod = (
+        _prepare_render_context(snapshot)
+    )
+    test_mod = next(m for m in snapshot.modules if m.file_path == "tests/test_calc.py")
+    test_syms = list(syms_by_mod[test_mod.id])
+    test_res = list(res_by_mod[test_mod.id])
+    base_mod_in = serializer._build_module_render_inputs(
+        snapshot,
+        test_mod,
+        symbols=test_syms,
+        resolutions=test_res,
+        reg=reg,
+        entity_hashes=entity_hashes,
+        edges_by_source=edges_by_source,
+        edges_by_target=edges_by_target,
+    )
+
+    # Swapping symbol order (AST DFS order) changes render_input_hash
+    swapped_syms = list(reversed(test_syms))
+    assert (
+        serializer._build_module_render_inputs(
+            snapshot,
+            test_mod,
+            symbols=swapped_syms,
+            resolutions=test_res,
+            reg=reg,
+            entity_hashes=entity_hashes,
+            edges_by_source=edges_by_source,
+            edges_by_target=edges_by_target,
+        ).render_input_hash
+        != base_mod_in.render_input_hash
+    )
+
+    # Swapping import observation statement order changes render_input_hash
+    swapped_obs_mod = test_mod.model_copy(
+        update={"import_observations": list(reversed(test_mod.import_observations))}
+    )
+    assert (
+        serializer._build_module_render_inputs(
+            snapshot,
+            swapped_obs_mod,
+            symbols=test_syms,
+            resolutions=test_res,
+            reg=reg,
+            entity_hashes=entity_hashes,
+            edges_by_source=edges_by_source,
+            edges_by_target=edges_by_target,
+        ).render_input_hash
+        != base_mod_in.render_input_hash
+    )
+
+    # Reordering multi-binding ImportObservation bindings changes render_input_hash
+    multi_obs_idx = next(
+        i for i, obs in enumerate(test_mod.import_observations) if len(obs.bindings) >= 2
+    )
+    multi_obs = test_mod.import_observations[multi_obs_idx]
+    swapped_bindings = [
+        multi_obs.bindings[1].model_copy(update={"binding_ordinal": 0}),
+        multi_obs.bindings[0].model_copy(update={"binding_ordinal": 1}),
+        *multi_obs.bindings[2:],
+    ]
+    reordered_obs = multi_obs.model_copy(update={"bindings": swapped_bindings})
+    new_obs_list = list(test_mod.import_observations)
+    new_obs_list[multi_obs_idx] = reordered_obs
+    reordered_bindings_mod = test_mod.model_copy(update={"import_observations": new_obs_list})
+    assert (
+        serializer._build_module_render_inputs(
+            snapshot,
+            reordered_bindings_mod,
+            symbols=test_syms,
+            resolutions=test_res,
+            reg=reg,
+            entity_hashes=entity_hashes,
+            edges_by_source=edges_by_source,
+            edges_by_target=edges_by_target,
+        ).render_input_hash
+        != base_mod_in.render_input_hash
+    )
+
+    # Reordering SymbolEntity.parameters / decorators / bases / roles changes render_input_hash
+    sample_sym = test_syms[0]
+    sym_ordered_base = sample_sym.model_copy(
+        update={
+            "parameters": ["a", "b"],
+            "bases": ["B1", "B2"],
+            "decorators": ["d1", "d2"],
+        }
+    )
+    in_ordered_base = serializer._build_module_render_inputs(
+        snapshot,
+        test_mod,
+        symbols=[sym_ordered_base, *test_syms[1:]],
+        resolutions=test_res,
+        reg=reg,
+        entity_hashes=entity_hashes,
+        edges_by_source=edges_by_source,
+        edges_by_target=edges_by_target,
+    )
+    for ordered_field in (
+        {"parameters": ["b", "a"]},
+        {"bases": ["B2", "B1"]},
+        {"decorators": ["d2", "d1"]},
+    ):
+        mut_ordered_sym = sym_ordered_base.model_copy(update=ordered_field)
+        assert (
+            serializer._build_module_render_inputs(
+                snapshot,
+                test_mod,
+                symbols=[mut_ordered_sym, *test_syms[1:]],
+                resolutions=test_res,
+                reg=reg,
+                entity_hashes=entity_hashes,
+                edges_by_source=edges_by_source,
+                edges_by_target=edges_by_target,
+            ).render_input_hash
+            != in_ordered_base.render_input_hash
+        )
+
+
+def test_m2d2_git_baseline_exact_output_parity(tmp_path: Path):
+    """Verify byte-for-byte parity with the M2D.2 serializer commit.
+
+    Portability note:
+    - Requires the M2D.2 baseline commit object (``b68eaab9e97e1a74c9664e645ce86c61bacda632``)
+      to be present in the local Git object database for ``git show``.
+    - Shallow CI checkouts (e.g., ``actions/checkout`` default ``fetch-depth: 1``) do not
+      include historical commits; configure CI with ``fetch-depth: 0`` (or explicitly run
+      ``git fetch --unshallow`` / ``git fetch origin b68eaab9e97e1a74c9664e645ce86c61bacda632``)
+      so this parity assertion remains active rather than skipped.
+    """
+    baseline_commit = "b68eaab9e97e1a74c9664e645ce86c61bacda632"
+    repo_root = Path(__file__).resolve().parents[2]
+    try:
+        m2d2_source = subprocess.check_output(
+            ["git", "show", f"{baseline_commit}:app/knowledge/okf_serializer.py"],
+            cwd=repo_root,
+            text=True,
+            stderr=subprocess.PIPE,
+        )
+    except subprocess.CalledProcessError as exc:
+        pytest.fail(
+            f"Unable to read M2D.2 baseline commit {baseline_commit} via 'git show' "
+            f"(exit code {exc.returncode}: {exc.stderr.strip()}). "
+            "This parity test requires commit b68eaab9e97e1a74c9664e645ce86c61bacda632 in the "
+            "local Git object database; configure shallow CI checkouts with fetch-depth: 0 "
+            "or run 'git fetch origin b68eaab9e97e1a74c9664e645ce86c61bacda632'."
+        )
+    baseline_module_path = tmp_path / "m2d2_baseline_okf_serializer.py"
+    baseline_module_path.write_text(m2d2_source, encoding="utf-8")
+
+    spec = importlib.util.spec_from_file_location(
+        "m2d2_baseline_okf_serializer", baseline_module_path
+    )
+    assert spec is not None and spec.loader is not None
+    baseline_mod = importlib.util.module_from_spec(spec)
+    sys.modules["m2d2_baseline_okf_serializer"] = baseline_mod
+    try:
+        spec.loader.exec_module(baseline_mod)
+
+        repo = tmp_path / "parity_repo"
+        _create_full_okf_demo_repo(repo)
+        snapshot = KnowledgeGraphBuilder().build(repo)
+
+        baseline_res = baseline_mod.OKFSerializer().render(snapshot)
+        current_res = OKFSerializer().render(snapshot)
+
+        baseline_md_paths = {
+            p for p in baseline_res.rendered_files if p != "okf_manifest.json"
+        }
+        current_md_paths = {
+            p for p in current_res.rendered_files if p != "okf_manifest.json"
+        }
+        assert current_md_paths == baseline_md_paths
+        assert len(current_md_paths) >= 10
+
+        # Every Markdown document (frontmatter + body) must be byte-for-byte identical
+        for doc_path in sorted(current_md_paths):
+            assert current_res.rendered_files[doc_path] == baseline_res.rendered_files[doc_path], (
+                f"Byte mismatch vs M2D.2 baseline for '{doc_path}'"
+            )
+
+        # Entity registry must match identically
+        baseline_manifest = json.loads(baseline_res.rendered_files["okf_manifest.json"])
+        current_manifest = json.loads(current_res.rendered_files["okf_manifest.json"])
+        assert current_manifest["entity_registry"] == baseline_manifest["entity_registry"]
+
+        # Manifest documents must match identically once additive render_input_hash is excluded
+        assert len(current_manifest["documents"]) == len(baseline_manifest["documents"])
+        for doc_entry in current_manifest["documents"]:
+            assert isinstance(doc_entry.get("render_input_hash"), str)
+            assert len(doc_entry["render_input_hash"]) == 64
+            doc_entry.pop("render_input_hash")
+        assert current_manifest == baseline_manifest
+
+        # Full disk export via serialize() also matches M2D.2 baseline byte-for-byte on all Markdown files
+        old_out = tmp_path / "m2d2_out"
+        new_out = tmp_path / "m2e_phase1_out"
+        baseline_mod.OKFSerializer().serialize(snapshot, old_out)
+        OKFSerializer().serialize(snapshot, new_out)
+        for doc_path in sorted(current_md_paths):
+            assert (new_out / doc_path).read_bytes() == (old_out / doc_path).read_bytes()
+    finally:
+        sys.modules.pop("m2d2_baseline_okf_serializer", None)

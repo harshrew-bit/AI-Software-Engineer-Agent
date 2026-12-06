@@ -161,6 +161,7 @@ class KnowledgeDocumentRecord:
     primary_entity_content_hash: str
     aggregate_content_hash: str
     document_sha256: str
+    render_input_hash: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -1073,6 +1074,225 @@ def _resolve_link(
     return compute_relative_link(source_doc_path, target.doc_path, target.anchor)
 
 
+def _target_ref_proj(
+    reg: _RegistryState,
+    entity_id: str,
+    *,
+    context: str,
+) -> List[Optional[str]]:
+    target = _resolve_target(reg.entity_registry, entity_id, context=context)
+    return [entity_id, target.doc_path, target.anchor]
+
+
+def _link_from_target_ref(source_doc_path: str, target_ref: Sequence[Optional[str]]) -> str:
+    target_doc_path = target_ref[1]
+    assert isinstance(target_doc_path, str)
+    return compute_relative_link(source_doc_path, target_doc_path, target_ref[2])
+
+
+def _edge_render_proj(
+    edge: KnowledgeEdge,
+    *,
+    reg: _RegistryState,
+    direction: Literal["outgoing", "incoming"],
+) -> Dict[str, Any]:
+    counterpart_id = edge.target_id if direction == "outgoing" else edge.source_id
+    counterpart_ref = _target_ref_proj(
+        reg,
+        counterpart_id,
+        context=f"{edge.relation_type} edge '{edge.id}'",
+    )
+    proj: Dict[str, Any] = {
+        "edge_id": edge.id,
+        "relation_type": edge.relation_type,
+        "source_id": edge.source_id,
+        "target_id": edge.target_id,
+        "counterpart_ref": counterpart_ref,
+        "metadata": _json_safe(edge.metadata),
+        "provenance": _provenance_dict(edge.provenance),
+    }
+    if edge.relation_type == "TESTS":
+        raw_records = edge.metadata.get("evidence_records", ())
+        evidence_proj: List[Dict[str, Any]] = []
+        for raw_rec in raw_records:
+            rec = (
+                raw_rec
+                if isinstance(raw_rec, TestEvidenceRecord)
+                else TestEvidenceRecord.model_validate(raw_rec)
+            )
+            obs_ref = _target_ref_proj(
+                reg,
+                rec.import_observation_id,
+                context=f"TESTS edge '{edge.id}' evidence observation",
+            )
+            fact_refs = [
+                _target_ref_proj(
+                    reg,
+                    fid,
+                    context=f"TESTS edge '{edge.id}' supporting_fact_id",
+                )
+                for fid in rec.supporting_fact_ids
+            ]
+            evidence_proj.append(
+                {
+                    "evidence_type": rec.evidence_type,
+                    "import_observation_id": rec.import_observation_id,
+                    "observation_ref": obs_ref,
+                    "rule": rec.rule,
+                    "confidence": rec.confidence,
+                    "supporting_fact_refs": fact_refs,
+                }
+            )
+        proj["evidence_links"] = evidence_proj
+    elif isinstance(edge.provenance, InferenceProvenance):
+        proj["supporting_fact_refs"] = [
+            _target_ref_proj(
+                reg,
+                fid,
+                context=f"{edge.relation_type} edge '{edge.id}' supporting_fact_id",
+            )
+            for fid in edge.provenance.supporting_fact_ids
+        ]
+
+    if edge.relation_type == "IMPORTS" and direction == "incoming":
+        obs_id = str(edge.metadata.get("observation_id", ""))
+        proj["observation_ref"] = _target_ref_proj(
+            reg,
+            obs_id,
+            context=f"IMPORTS '{edge.id}' observation",
+        )
+    return proj
+
+
+def _edge_entry_from_proj(
+    edge_proj: Mapping[str, Any],
+    *,
+    source_doc_path: str,
+) -> Dict[str, Any]:
+    entry: Dict[str, Any] = {
+        "edge_id": edge_proj["edge_id"],
+        "relation_type": edge_proj["relation_type"],
+        "source_id": edge_proj["source_id"],
+        "target_id": edge_proj["target_id"],
+        "link": _link_from_target_ref(source_doc_path, edge_proj["counterpart_ref"]),
+        "metadata": edge_proj["metadata"],
+        "provenance": dict(edge_proj["provenance"]),
+    }
+    if edge_proj["relation_type"] == "TESTS":
+        entry["evidence_links"] = [
+            {
+                "evidence_type": rec["evidence_type"],
+                "import_observation_id": rec["import_observation_id"],
+                "observation_link": _link_from_target_ref(
+                    source_doc_path, rec["observation_ref"]
+                ),
+                "rule": rec["rule"],
+                "confidence": rec["confidence"],
+                "supporting_facts": [
+                    {
+                        "fact_id": ref[0],
+                        "link": _link_from_target_ref(source_doc_path, ref),
+                    }
+                    for ref in rec["supporting_fact_refs"]
+                ],
+            }
+            for rec in edge_proj["evidence_links"]
+        ]
+    elif "supporting_fact_refs" in edge_proj:
+        entry["supporting_facts"] = [
+            {
+                "fact_id": ref[0],
+                "link": _link_from_target_ref(source_doc_path, ref),
+            }
+            for ref in edge_proj["supporting_fact_refs"]
+        ]
+    return entry
+
+
+@dataclass(frozen=True)
+class _BaseRenderInputs:
+    doc_id: str
+    doc_path: str
+    doc_type: DocumentType
+    entity_id: str
+    entity_ids: Tuple[str, ...]
+    entity_content_hashes: Tuple[Tuple[str, str], ...]
+    aggregate_content_hash: str
+    canonical_payload: Mapping[str, Any]
+    render_input_hash: str
+
+
+@dataclass(frozen=True)
+class _RepositoryRenderInputs(_BaseRenderInputs):
+    """Canonical single-source-of-truth render descriptor for repository.md."""
+
+
+@dataclass(frozen=True)
+class _ConfigurationRenderInputs(_BaseRenderInputs):
+    """Canonical single-source-of-truth render descriptor for configurations/*.md."""
+
+
+@dataclass(frozen=True)
+class _DependencyRenderInputs(_BaseRenderInputs):
+    """Canonical single-source-of-truth render descriptor for dependencies/*.md."""
+
+
+@dataclass(frozen=True)
+class _SymbolRenderInputs:
+    """Canonical render projection for one SymbolEntity embedded in a module doc."""
+
+    id: str
+    module_id: str
+    kind: str
+    name: str
+    qualified_name: str
+    start_line: int
+    end_line: Optional[int]
+    parent_symbol_id: Optional[str]
+    parent_symbol_ref: Optional[Tuple[Optional[str], ...]]
+    signature: Optional[str]
+    parameters: Tuple[str, ...]
+    return_annotation: Optional[str]
+    is_async: Optional[bool]
+    bases: Tuple[str, ...]
+    decorators: Tuple[str, ...]
+    roles: Tuple[str, ...]
+    docstring: Optional[str]
+    content_hash: str
+    anchor: Optional[str]
+    provenance: Mapping[str, Any]
+
+
+@dataclass(frozen=True)
+class _ModuleRenderInputs(_BaseRenderInputs):
+    """Canonical single-source-of-truth render descriptor for modules/*.md and tests/*.md."""
+
+
+def _base_envelope_from_payload(
+    payload: Mapping[str, Any],
+    *,
+    snapshot_id: str,
+    content_fingerprint: str,
+) -> Dict[str, Any]:
+    return {
+        "okf_version": payload["okf_version"],
+        "doc_id": payload["doc_id"],
+        "doc_type": payload["doc_type"],
+        "snapshot_id": snapshot_id,
+        "repo_id": payload["repo_id"],
+        "commit_sha": payload["commit_sha"],
+        "content_fingerprint": content_fingerprint,
+        "schema_version": payload["schema_version"],
+        "scanner_version": payload["scanner_version"],
+        "entity_id": payload["entity_id"],
+        "entity_ids": list(payload["entity_ids"]),
+        "entity_content_hashes": {
+            eid: chash for eid, chash in payload["entity_content_hashes"]
+        },
+        "aggregate_content_hash": payload["aggregate_content_hash"],
+    }
+
+
 def _edge_entry(
     edge: KnowledgeEdge,
     *,
@@ -1288,6 +1508,12 @@ def _validate_rendered_bundle(
             hval = rec.get(hkey)
             if not isinstance(hval, str) or not _SHA256_64_RE.fullmatch(hval):
                 errors.append(f"Manifest documents[{idx}] invalid '{hkey}': {hval!r}")
+        if "render_input_hash" in rec and rec["render_input_hash"] is not None:
+            rhval = rec["render_input_hash"]
+            if not isinstance(rhval, str) or not _SHA256_64_RE.fullmatch(rhval):
+                errors.append(
+                    f"Manifest documents[{idx}] invalid 'render_input_hash': {rhval!r}"
+                )
         rec_eids = rec.get("entity_ids")
         if not isinstance(rec_eids, list) or not rec_eids or not all(
             isinstance(eid, str) and eid for eid in rec_eids
@@ -1989,6 +2215,7 @@ class OKFSerializer:
                     "entity_ids": list(rec.entity_ids),
                     "primary_entity_content_hash": rec.primary_entity_content_hash,
                     "aggregate_content_hash": rec.aggregate_content_hash,
+                    "render_input_hash": rec.render_input_hash,
                     "document_sha256": rec.document_sha256,
                 }
                 for rec in doc_records
@@ -2175,14 +2402,14 @@ class OKFSerializer:
             "aggregate_content_hash": aggregate_hash,
         }
 
-    def _render_repository_doc(
+    def _build_repository_render_inputs(
         self,
         snapshot: RepositorySnapshot,
         *,
         reg: _RegistryState,
         entity_hashes: Mapping[str, str],
         edges_by_source: Mapping[str, Sequence[KnowledgeEdge]],
-    ) -> Tuple[KnowledgeDocumentRecord, bytes]:
+    ) -> _RepositoryRenderInputs:
         repo = snapshot.repository
         doc_path = reg.entity_registry[repo.id].doc_path
         sorted_dirs = sorted(snapshot.directories, key=lambda item: item.path)
@@ -2194,6 +2421,9 @@ class OKFSerializer:
             *(fw.id for fw in sorted_fws),
         ]
         doc_entity_hashes = {eid: entity_hashes[eid] for eid in entity_ids}
+        sorted_entity_hashes = tuple(
+            (eid, doc_entity_hashes[eid]) for eid in sorted(doc_entity_hashes)
+        )
 
         contains_edges: List[KnowledgeEdge] = [
             *(e for e in edges_by_source.get(repo.id, ()) if e.relation_type == "CONTAINS"),
@@ -2207,9 +2437,12 @@ class OKFSerializer:
         uses_fw_edges: List[KnowledgeEdge] = [
             e for e in edges_by_source.get(repo.id, ()) if e.relation_type == "USES_FRAMEWORK"
         ]
+        sorted_contains = sorted(contains_edges, key=lambda item: item.id)
+        sorted_uses_fw = sorted(uses_fw_edges, key=lambda item: item.id)
         doc_edges = sorted([*contains_edges, *uses_fw_edges], key=lambda item: item.id)
 
         fp_by_path = {fp.file_path: fp for fp in snapshot.file_fingerprints}
+        sorted_files = sorted(snapshot.file_inventory, key=lambda item: item.path)
         inventory_rows = [
             [
                 df.path,
@@ -2222,118 +2455,227 @@ class OKFSerializer:
                 fp_by_path[df.path].content_status,
                 fp_by_path[df.path].file_sha256,
             ]
-            for df in sorted(snapshot.file_inventory, key=lambda item: item.path)
+            for df in sorted_files
         ]
 
         aggregate_hash = _canonical_sha256(
             {
                 "doc_type": "repository",
                 "primary_entity_id": repo.id,
-                "entity_hashes": [[eid, doc_entity_hashes[eid]] for eid in sorted(doc_entity_hashes)],
+                "entity_hashes": [[eid, chash] for eid, chash in sorted_entity_hashes],
                 "import_resolutions": [],
                 "relationships": [_edge_projection(e) for e in doc_edges],
                 "file_inventory": inventory_rows,
             }
         )
 
-        embedded_entities: List[Dict[str, Any]] = []
-        for d in sorted_dirs:
-            embedded_entities.append(
+        doc_id = f"doc:{repo.id}:{doc_path}"
+        canonical_payload: Dict[str, Any] = {
+            "okf_version": OKF_VERSION,
+            "doc_id": doc_id,
+            "doc_path": doc_path,
+            "doc_type": "repository",
+            "repo_id": repo.id,
+            "commit_sha": snapshot.commit_sha,
+            "schema_version": snapshot.schema_version,
+            "scanner_version": snapshot.scanner_version,
+            "entity_id": repo.id,
+            "entity_ids": list(entity_ids),
+            "entity_content_hashes": [
+                [eid, chash] for eid, chash in sorted_entity_hashes
+            ],
+            "aggregate_content_hash": aggregate_hash,
+            "primary_entity": {
+                "id": repo.id,
+                "entity_type": "Repository",
+                "name": repo.name,
+                "root_path": repo.root_path,
+                "remote_url": repo.remote_url,
+                "default_branch": repo.default_branch,
+                "language_stats": [
+                    [s.language, s.file_count, s.total_bytes]
+                    for s in repo.language_stats
+                ],
+                "content_hash": doc_entity_hashes[repo.id],
+                "provenance": _provenance_dict(repo.provenance),
+            },
+            "directories": [
                 {
                     "id": d.id,
-                    "entity_type": "Directory",
                     "path": d.path,
                     "content_hash": doc_entity_hashes[d.id],
                     "anchor": reg.entity_registry[d.id].anchor,
                     "provenance": _provenance_dict(d.provenance),
                 }
-            )
-        for fw in sorted_fws:
-            embedded_entities.append(
+                for d in sorted_dirs
+            ],
+            "frameworks": [
                 {
                     "id": fw.id,
-                    "entity_type": "Framework",
                     "name": fw.name,
                     "category": fw.category,
                     "content_hash": doc_entity_hashes[fw.id],
                     "anchor": reg.entity_registry[fw.id].anchor,
                     "provenance": _provenance_dict(fw.provenance),
+                    "supporting_fact_refs": [
+                        _target_ref_proj(reg, fid, context=f"Framework {fw.id}")
+                        for fid in fw.provenance.supporting_fact_ids
+                    ],
+                }
+                for fw in sorted_fws
+            ],
+            "relationships": {
+                "contains": [
+                    {
+                        "edge": _edge_render_proj(e, reg=reg, direction="outgoing"),
+                        "source_ref": _target_ref_proj(
+                            reg, e.source_id, context=f"CONTAINS '{e.id}' source"
+                        ),
+                        "target_ref": _target_ref_proj(
+                            reg, e.target_id, context=f"CONTAINS '{e.id}' target"
+                        ),
+                    }
+                    for e in sorted_contains
+                ],
+                "uses_framework": [
+                    _edge_render_proj(e, reg=reg, direction="outgoing")
+                    for e in sorted_uses_fw
+                ],
+            },
+            "file_inventory": [
+                [
+                    df.path,
+                    reg.file_inventory_anchors[df.path],
+                    df.size_bytes,
+                    df.extension,
+                    df.language,
+                    df.is_binary,
+                    df.is_test_file,
+                    df.skipped_reason,
+                    fp_by_path[df.path].content_status,
+                    fp_by_path[df.path].file_sha256,
+                ]
+                for df in sorted_files
+            ],
+        }
+        return _RepositoryRenderInputs(
+            doc_id=doc_id,
+            doc_path=doc_path,
+            doc_type="repository",
+            entity_id=repo.id,
+            entity_ids=tuple(entity_ids),
+            entity_content_hashes=sorted_entity_hashes,
+            aggregate_content_hash=aggregate_hash,
+            canonical_payload=canonical_payload,
+            render_input_hash=_canonical_sha256(canonical_payload),
+        )
+
+    def _render_repository_doc_from_inputs(
+        self,
+        inputs: _RepositoryRenderInputs,
+        *,
+        snapshot_id: str,
+        content_fingerprint: str,
+    ) -> Tuple[KnowledgeDocumentRecord, bytes]:
+        p = inputs.canonical_payload
+        doc_path = inputs.doc_path
+        pe = p["primary_entity"]
+        dirs_in = p["directories"]
+        fws_in = p["frameworks"]
+        rels_in = p["relationships"]
+        contains_items = rels_in["contains"]
+        uses_fw_items = rels_in["uses_framework"]
+        inventory_items = p["file_inventory"]
+
+        embedded_entities: List[Dict[str, Any]] = []
+        for d in dirs_in:
+            embedded_entities.append(
+                {
+                    "id": d["id"],
+                    "entity_type": "Directory",
+                    "path": d["path"],
+                    "content_hash": d["content_hash"],
+                    "anchor": d["anchor"],
+                    "provenance": dict(d["provenance"]),
+                }
+            )
+        for fw in fws_in:
+            embedded_entities.append(
+                {
+                    "id": fw["id"],
+                    "entity_type": "Framework",
+                    "name": fw["name"],
+                    "category": fw["category"],
+                    "content_hash": fw["content_hash"],
+                    "anchor": fw["anchor"],
+                    "provenance": dict(fw["provenance"]),
                 }
             )
 
         frontmatter: Dict[str, Any] = {
-            **self._base_envelope(
-                snapshot,
-                doc_path=doc_path,
-                doc_type="repository",
-                primary_id=repo.id,
-                entity_ids=entity_ids,
-                doc_entity_hashes=doc_entity_hashes,
-                aggregate_hash=aggregate_hash,
+            **_base_envelope_from_payload(
+                p,
+                snapshot_id=snapshot_id,
+                content_fingerprint=content_fingerprint,
             ),
-            "name": repo.name,
-            "root_path": repo.root_path,
-            "remote_url": repo.remote_url,
-            "default_branch": repo.default_branch,
-            "language_stats": [s.model_dump(mode="json") for s in repo.language_stats],
+            "name": pe["name"],
+            "root_path": pe["root_path"],
+            "remote_url": pe["remote_url"],
+            "default_branch": pe["default_branch"],
+            "language_stats": [
+                {"language": ls[0], "file_count": ls[1], "total_bytes": ls[2]}
+                for ls in pe["language_stats"]
+            ],
             "primary_entity": {
-                "id": repo.id,
+                "id": pe["id"],
                 "entity_type": "Repository",
-                "content_hash": doc_entity_hashes[repo.id],
-                "provenance": _provenance_dict(repo.provenance),
+                "content_hash": pe["content_hash"],
+                "provenance": dict(pe["provenance"]),
             },
             "embedded_entities": embedded_entities,
             "relationships": {
                 "contains": [
-                    _edge_entry(
-                        e,
-                        source_doc_path=doc_path,
-                        registry=reg.entity_registry,
-                        direction="outgoing",
-                    )
-                    for e in sorted(contains_edges, key=lambda item: item.id)
+                    _edge_entry_from_proj(item["edge"], source_doc_path=doc_path)
+                    for item in contains_items
                 ],
                 "uses_framework": [
-                    _edge_entry(
-                        e,
-                        source_doc_path=doc_path,
-                        registry=reg.entity_registry,
-                        direction="outgoing",
-                    )
-                    for e in sorted(uses_fw_edges, key=lambda item: item.id)
+                    _edge_entry_from_proj(item, source_doc_path=doc_path)
+                    for item in uses_fw_items
                 ],
             },
         }
 
+        pe_prov = pe["provenance"]
         lines: List[str] = [
-            f"# Repository: `{repo.name}`",
+            f"# Repository: `{pe['name']}`",
             "",
-            f"- **ID**: `{repo.id}`",
-            f"- **Snapshot ID**: `{snapshot.id}`",
-            f"- **Commit SHA**: `{snapshot.commit_sha or 'none'}`",
-            f"- **Remote URL**: `{repo.remote_url or 'none'}`",
-            f"- **Default Branch**: `{repo.default_branch or 'none'}`",
-            f"- **Primary Provenance**: `{repo.provenance.category}` via `{repo.provenance.extraction_method}`",
+            f"- **ID**: `{pe['id']}`",
+            f"- **Snapshot ID**: `{snapshot_id}`",
+            f"- **Commit SHA**: `{p['commit_sha'] or 'none'}`",
+            f"- **Remote URL**: `{pe['remote_url'] or 'none'}`",
+            f"- **Default Branch**: `{pe['default_branch'] or 'none'}`",
+            f"- **Primary Provenance**: `{pe_prov['category']}` via `{pe_prov['extraction_method']}`",
             "",
             "## Language Statistics",
             "",
         ]
-        if repo.language_stats:
+        if pe["language_stats"]:
             lines.extend(["| Language | Files | Bytes |", "|---|---:|---:|"])
-            for stat in repo.language_stats:
-                lines.append(f"| `{stat.language}` | {stat.file_count} | {stat.total_bytes} |")
+            for lang, file_count, total_bytes in pe["language_stats"]:
+                lines.append(f"| `{lang}` | {file_count} | {total_bytes} |")
         else:
             lines.append("_No language statistics recorded._")
 
         lines.extend(["", "## Directories & Contained Items (`CONTAINS`)", ""])
-        if sorted_dirs:
-            for d in sorted_dirs:
-                anchor_id = (reg.entity_registry[d.id].anchor or "").lstrip("#")
+        if dirs_in:
+            for d in dirs_in:
+                anchor_id = (d["anchor"] or "").lstrip("#")
+                d_prov = d["provenance"]
                 lines.append(f'<a id="{anchor_id}"></a>')
-                lines.append(f"### Directory `{d.path}/`")
+                lines.append(f"### Directory `{d['path']}/`")
                 lines.append("")
                 lines.append(
-                    f"- **ID**: `{d.id}` (`{d.provenance.category}`, `{d.provenance.extraction_method}`)"
+                    f"- **ID**: `{d['id']}` (`{d_prov['category']}`, `{d_prov['extraction_method']}`)"
                 )
                 lines.append("")
         else:
@@ -2341,35 +2683,33 @@ class OKFSerializer:
             lines.append("")
 
         lines.extend(["| Container | Relation | Target | Edge ID | Provenance |", "|---|---|---|---|---|"])
-        if contains_edges:
-            for e in sorted(contains_edges, key=lambda item: item.id):
-                src_link = _resolve_link(
-                    reg.entity_registry, doc_path, e.source_id, context=f"CONTAINS '{e.id}' source"
-                )
-                tgt_link = _resolve_link(
-                    reg.entity_registry, doc_path, e.target_id, context=f"CONTAINS '{e.id}' target"
-                )
+        if contains_items:
+            for item in contains_items:
+                edge_p = item["edge"]
+                src_link = _link_from_target_ref(doc_path, item["source_ref"])
+                tgt_link = _link_from_target_ref(doc_path, item["target_ref"])
                 lines.append(
-                    f"| [`{_md_escape_label(e.source_id)}`]({src_link}) | `CONTAINS` | "
-                    f"[`{_md_escape_label(e.target_id)}`]({tgt_link}) | `{e.id}` | `{e.provenance.category}` |"
+                    f"| [`{_md_escape_label(edge_p['source_id'])}`]({src_link}) | `CONTAINS` | "
+                    f"[`{_md_escape_label(edge_p['target_id'])}`]({tgt_link}) | `{edge_p['edge_id']}` | `{edge_p['provenance']['category']}` |"
                 )
         else:
             lines.append("| — | `CONTAINS` | — | _None_ | — |")
 
         lines.extend(["", "## Detected Frameworks (`USES_FRAMEWORK`)", ""])
-        if sorted_fws:
-            for fw in sorted_fws:
-                fw_anchor_id = (reg.entity_registry[fw.id].anchor or "").lstrip("#")
+        if fws_in:
+            for fw in fws_in:
+                fw_anchor_id = (fw["anchor"] or "").lstrip("#")
+                fw_prov = fw["provenance"]
                 lines.append(f'<a id="{fw_anchor_id}"></a>')
-                lines.append(f"### Framework: `{fw.name}` (`{fw.category}`)")
+                lines.append(f"### Framework: `{fw['name']}` (`{fw['category']}`)")
                 lines.append("")
                 lines.append(
-                    f"- **ID**: `{fw.id}` | **Provenance**: `{fw.provenance.category}` "
-                    f"(confidence=`{fw.provenance.confidence}`, rule=`{fw.provenance.rule}`)"
+                    f"- **ID**: `{fw['id']}` | **Provenance**: `{fw_prov['category']}` "
+                    f"(confidence=`{fw_prov['confidence']}`, rule=`{fw_prov['rule']}`)"
                 )
                 fact_links = ", ".join(
-                    f"[`{_md_escape_label(fid)}`]({_resolve_link(reg.entity_registry, doc_path, fid, context=f'Framework {fw.id}')})"
-                    for fid in fw.provenance.supporting_fact_ids
+                    f"[`{_md_escape_label(ref[0])}`]({_link_from_target_ref(doc_path, ref)})"
+                    for ref in fw["supporting_fact_refs"]
                 )
                 lines.append(f"- **Supporting Facts**: {fact_links}")
                 lines.append("")
@@ -2377,37 +2717,68 @@ class OKFSerializer:
             lines.append("_No frameworks detected._")
 
         lines.extend(["", '<a id="file-inventory"></a>', "## File Inventory & Fingerprints", ""])
-        if snapshot.file_inventory:
+        if inventory_items:
             lines.extend(
                 [
                     "| Path | Size | Extension | Language | Status | Skipped Reason | SHA-256 |",
                     "|---|---:|---|---|---|---|---|",
                 ]
             )
-            for df in sorted(snapshot.file_inventory, key=lambda item: item.path):
-                fp = fp_by_path[df.path]
-                row_anchor_id = reg.file_inventory_anchors[df.path].lstrip("#")
+            for (
+                path,
+                row_anchor,
+                size_bytes,
+                extension,
+                language,
+                _is_binary,
+                _is_test_file,
+                skipped_reason,
+                content_status,
+                file_sha256,
+            ) in inventory_items:
+                row_anchor_id = row_anchor.lstrip("#")
                 lines.append(
-                    f'| <a id="{row_anchor_id}"></a>`{df.path}` | {df.size_bytes} | '
-                    f"`{df.extension or '-'}` | `{df.language or '-'}` | `{fp.content_status}` | "
-                    f"`{df.skipped_reason or '-'}` | `{fp.file_sha256 or '-'}` |"
+                    f'| <a id="{row_anchor_id}"></a>`{path}` | {size_bytes} | '
+                    f"`{extension or '-'}` | `{language or '-'}` | `{content_status}` | "
+                    f"`{skipped_reason or '-'}` | `{file_sha256 or '-'}` |"
                 )
         else:
             lines.append("_Repository contains no discovered files._")
 
         payload = _render_yaml_document(frontmatter, lines)
         record = KnowledgeDocumentRecord(
-            doc_id=frontmatter["doc_id"],
+            doc_id=inputs.doc_id,
             doc_path=doc_path,
-            doc_type="repository",
-            entity_ids=tuple(entity_ids),
-            primary_entity_content_hash=doc_entity_hashes[repo.id],
-            aggregate_content_hash=aggregate_hash,
+            doc_type=inputs.doc_type,
+            entity_ids=inputs.entity_ids,
+            primary_entity_content_hash=pe["content_hash"],
+            aggregate_content_hash=inputs.aggregate_content_hash,
             document_sha256=_sha256_bytes(payload),
+            render_input_hash=inputs.render_input_hash,
         )
         return record, payload
 
-    def _render_configuration_doc(
+    def _render_repository_doc(
+        self,
+        snapshot: RepositorySnapshot,
+        *,
+        reg: _RegistryState,
+        entity_hashes: Mapping[str, str],
+        edges_by_source: Mapping[str, Sequence[KnowledgeEdge]],
+    ) -> Tuple[KnowledgeDocumentRecord, bytes]:
+        inputs = self._build_repository_render_inputs(
+            snapshot,
+            reg=reg,
+            entity_hashes=entity_hashes,
+            edges_by_source=edges_by_source,
+        )
+        return self._render_repository_doc_from_inputs(
+            inputs,
+            snapshot_id=snapshot.id,
+            content_fingerprint=snapshot.content_fingerprint,
+        )
+
+    def _build_configuration_render_inputs(
         self,
         snapshot: RepositorySnapshot,
         cfg: ConfigurationEntity,
@@ -2416,9 +2787,10 @@ class OKFSerializer:
         entity_hashes: Mapping[str, str],
         edges_by_source: Mapping[str, Sequence[KnowledgeEdge]],
         edges_by_target: Mapping[str, Sequence[KnowledgeEdge]],
-    ) -> Tuple[KnowledgeDocumentRecord, bytes]:
+    ) -> _ConfigurationRenderInputs:
         doc_path = reg.cfg_doc_by_id[cfg.id]
         doc_entity_hashes = {cfg.id: entity_hashes[cfg.id]}
+        sorted_entity_hashes = ((cfg.id, doc_entity_hashes[cfg.id]),)
 
         contained_by = [
             e for e in edges_by_target.get(cfg.id, ()) if e.relation_type == "CONTAINS"
@@ -2440,101 +2812,171 @@ class OKFSerializer:
             }
         )
 
-        rels: Dict[str, Any] = {
-            "declares": [
-                _edge_entry(
-                    e,
-                    source_doc_path=doc_path,
-                    registry=reg.entity_registry,
-                    direction="outgoing",
-                )
-                for e in declares_edges
-            ]
-        }
-        if contained_by:
-            rels["contained_by"] = _edge_entry(
-                contained_by[0],
-                source_doc_path=doc_path,
-                registry=reg.entity_registry,
-                direction="incoming",
-            )
-
-        frontmatter: Dict[str, Any] = {
-            **self._base_envelope(
-                snapshot,
-                doc_path=doc_path,
-                doc_type="configuration",
-                primary_id=cfg.id,
-                entity_ids=[cfg.id],
-                doc_entity_hashes=doc_entity_hashes,
-                aggregate_hash=aggregate_hash,
-            ),
-            "file_path": cfg.file_path,
-            "file_type": cfg.file_type,
-            "project_name": cfg.project_name,
-            "project_version": cfg.project_version,
-            "requires_python": cfg.requires_python,
-            "metadata": _json_safe(cfg.metadata),
+        doc_id = f"doc:{snapshot.repository.id}:{doc_path}"
+        canonical_payload: Dict[str, Any] = {
+            "okf_version": OKF_VERSION,
+            "doc_id": doc_id,
+            "doc_path": doc_path,
+            "doc_type": "configuration",
+            "repo_id": snapshot.repository.id,
+            "commit_sha": snapshot.commit_sha,
+            "schema_version": snapshot.schema_version,
+            "scanner_version": snapshot.scanner_version,
+            "entity_id": cfg.id,
+            "entity_ids": [cfg.id],
+            "entity_content_hashes": [[cfg.id, doc_entity_hashes[cfg.id]]],
+            "aggregate_content_hash": aggregate_hash,
             "primary_entity": {
                 "id": cfg.id,
                 "entity_type": "Configuration",
+                "file_path": cfg.file_path,
+                "file_type": cfg.file_type,
+                "project_name": cfg.project_name,
+                "project_version": cfg.project_version,
+                "requires_python": cfg.requires_python,
+                "metadata": _json_safe(cfg.metadata),
                 "content_hash": doc_entity_hashes[cfg.id],
                 "provenance": _provenance_dict(cfg.provenance),
+            },
+            "relationships": {
+                "contained_by": (
+                    _edge_render_proj(contained_by[0], reg=reg, direction="incoming")
+                    if contained_by
+                    else None
+                ),
+                "declares": [
+                    _edge_render_proj(e, reg=reg, direction="outgoing")
+                    for e in declares_edges
+                ],
+            },
+        }
+        return _ConfigurationRenderInputs(
+            doc_id=doc_id,
+            doc_path=doc_path,
+            doc_type="configuration",
+            entity_id=cfg.id,
+            entity_ids=(cfg.id,),
+            entity_content_hashes=sorted_entity_hashes,
+            aggregate_content_hash=aggregate_hash,
+            canonical_payload=canonical_payload,
+            render_input_hash=_canonical_sha256(canonical_payload),
+        )
+
+    def _render_configuration_doc_from_inputs(
+        self,
+        inputs: _ConfigurationRenderInputs,
+        *,
+        snapshot_id: str,
+        content_fingerprint: str,
+    ) -> Tuple[KnowledgeDocumentRecord, bytes]:
+        p = inputs.canonical_payload
+        doc_path = inputs.doc_path
+        pe = p["primary_entity"]
+        rels_in = p["relationships"]
+        contained_by_item = rels_in["contained_by"]
+        declares_items = rels_in["declares"]
+
+        rels: Dict[str, Any] = {
+            "declares": [
+                _edge_entry_from_proj(item, source_doc_path=doc_path)
+                for item in declares_items
+            ]
+        }
+        if contained_by_item is not None:
+            rels["contained_by"] = _edge_entry_from_proj(
+                contained_by_item, source_doc_path=doc_path
+            )
+
+        frontmatter: Dict[str, Any] = {
+            **_base_envelope_from_payload(
+                p,
+                snapshot_id=snapshot_id,
+                content_fingerprint=content_fingerprint,
+            ),
+            "file_path": pe["file_path"],
+            "file_type": pe["file_type"],
+            "project_name": pe["project_name"],
+            "project_version": pe["project_version"],
+            "requires_python": pe["requires_python"],
+            "metadata": pe["metadata"],
+            "primary_entity": {
+                "id": pe["id"],
+                "entity_type": "Configuration",
+                "content_hash": pe["content_hash"],
+                "provenance": dict(pe["provenance"]),
             },
             "relationships": rels,
         }
 
+        pe_prov = pe["provenance"]
         lines: List[str] = [
-            f"# Configuration: `{cfg.file_path}`",
+            f"# Configuration: `{pe['file_path']}`",
             "",
-            f"- **ID**: `{cfg.id}`",
-            f"- **File Type**: `{cfg.file_type}`",
-            f"- **Project Name**: `{cfg.project_name or '-'}`",
-            f"- **Project Version**: `{cfg.project_version or '-'}`",
-            f"- **Requires Python**: `{cfg.requires_python or '-'}`",
-            f"- **Provenance**: `{cfg.provenance.category}` via `{cfg.provenance.extraction_method}`",
+            f"- **ID**: `{pe['id']}`",
+            f"- **File Type**: `{pe['file_type']}`",
+            f"- **Project Name**: `{pe['project_name'] or '-'}`",
+            f"- **Project Version**: `{pe['project_version'] or '-'}`",
+            f"- **Requires Python**: `{pe['requires_python'] or '-'}`",
+            f"- **Provenance**: `{pe_prov['category']}` via `{pe_prov['extraction_method']}`",
         ]
-        if contained_by:
-            cb_edge = contained_by[0]
-            cb_link = _resolve_link(
-                reg.entity_registry,
-                doc_path,
-                cb_edge.source_id,
-                context=f"CONTAINS '{cb_edge.id}' source",
-            )
+        if contained_by_item is not None:
+            cb_link = _link_from_target_ref(doc_path, contained_by_item["counterpart_ref"])
             lines.append(
-                f"- **Contained By**: [`{_md_escape_label(cb_edge.source_id)}`]({cb_link}) (`{cb_edge.id}`)"
+                f"- **Contained By**: [`{_md_escape_label(contained_by_item['source_id'])}`]({cb_link}) (`{contained_by_item['edge_id']}`)"
             )
 
         lines.extend(["", "## Declared Dependencies (`DECLARES`)", ""])
-        if declares_edges:
-            for e in declares_edges:
-                dep_link = _resolve_link(
-                    reg.entity_registry, doc_path, e.target_id, context=f"DECLARES '{e.id}' target"
-                )
+        if declares_items:
+            for item in declares_items:
+                dep_link = _link_from_target_ref(doc_path, item["counterpart_ref"])
                 decls = ", ".join(
                     f"`{d['group']}:{d['specifier'] or '*'}`"
-                    for d in e.metadata.get("declarations", [])
+                    for d in item["metadata"].get("declarations", [])
                 )
                 lines.append(
-                    f"- [`{_md_escape_label(e.target_id)}`]({dep_link}) (`{e.id}`, `{e.provenance.category}`): {decls}"
+                    f"- [`{_md_escape_label(item['target_id'])}`]({dep_link}) (`{item['edge_id']}`, `{item['provenance']['category']}`): {decls}"
                 )
         else:
             lines.append("_No dependencies declared by this manifest._")
 
         payload = _render_yaml_document(frontmatter, lines)
         record = KnowledgeDocumentRecord(
-            doc_id=frontmatter["doc_id"],
+            doc_id=inputs.doc_id,
             doc_path=doc_path,
-            doc_type="configuration",
-            entity_ids=(cfg.id,),
-            primary_entity_content_hash=doc_entity_hashes[cfg.id],
-            aggregate_content_hash=aggregate_hash,
+            doc_type=inputs.doc_type,
+            entity_ids=inputs.entity_ids,
+            primary_entity_content_hash=pe["content_hash"],
+            aggregate_content_hash=inputs.aggregate_content_hash,
             document_sha256=_sha256_bytes(payload),
+            render_input_hash=inputs.render_input_hash,
         )
         return record, payload
 
-    def _render_dependency_doc(
+    def _render_configuration_doc(
+        self,
+        snapshot: RepositorySnapshot,
+        cfg: ConfigurationEntity,
+        *,
+        reg: _RegistryState,
+        entity_hashes: Mapping[str, str],
+        edges_by_source: Mapping[str, Sequence[KnowledgeEdge]],
+        edges_by_target: Mapping[str, Sequence[KnowledgeEdge]],
+    ) -> Tuple[KnowledgeDocumentRecord, bytes]:
+        inputs = self._build_configuration_render_inputs(
+            snapshot,
+            cfg,
+            reg=reg,
+            entity_hashes=entity_hashes,
+            edges_by_source=edges_by_source,
+            edges_by_target=edges_by_target,
+        )
+        return self._render_configuration_doc_from_inputs(
+            inputs,
+            snapshot_id=snapshot.id,
+            content_fingerprint=snapshot.content_fingerprint,
+        )
+
+    def _build_dependency_render_inputs(
         self,
         snapshot: RepositorySnapshot,
         dep: DependencyEntity,
@@ -2542,9 +2984,10 @@ class OKFSerializer:
         reg: _RegistryState,
         entity_hashes: Mapping[str, str],
         edges_by_target: Mapping[str, Sequence[KnowledgeEdge]],
-    ) -> Tuple[KnowledgeDocumentRecord, bytes]:
+    ) -> _DependencyRenderInputs:
         doc_path = reg.dep_doc_by_id[dep.id]
         doc_entity_hashes = {dep.id: entity_hashes[dep.id]}
+        sorted_entity_hashes = ((dep.id, doc_entity_hashes[dep.id]),)
 
         declared_by = sorted(
             (e for e in edges_by_target.get(dep.id, ()) if e.relation_type == "DECLARES"),
@@ -2567,106 +3010,167 @@ class OKFSerializer:
             }
         )
 
-        frontmatter: Dict[str, Any] = {
-            **self._base_envelope(
-                snapshot,
-                doc_path=doc_path,
-                doc_type="dependency",
-                primary_id=dep.id,
-                entity_ids=[dep.id],
-                doc_entity_hashes=doc_entity_hashes,
-                aggregate_hash=aggregate_hash,
-            ),
-            "normalized_name": dep.normalized_name,
-            "ecosystem": dep.ecosystem,
-            "known_import_roots": list(dep.known_import_roots),
-            "specifiers": [s.model_dump(mode="json") for s in dep.specifiers],
+        doc_id = f"doc:{snapshot.repository.id}:{doc_path}"
+        canonical_payload: Dict[str, Any] = {
+            "okf_version": OKF_VERSION,
+            "doc_id": doc_id,
+            "doc_path": doc_path,
+            "doc_type": "dependency",
+            "repo_id": snapshot.repository.id,
+            "commit_sha": snapshot.commit_sha,
+            "schema_version": snapshot.schema_version,
+            "scanner_version": snapshot.scanner_version,
+            "entity_id": dep.id,
+            "entity_ids": [dep.id],
+            "entity_content_hashes": [[dep.id, doc_entity_hashes[dep.id]]],
+            "aggregate_content_hash": aggregate_hash,
             "primary_entity": {
                 "id": dep.id,
                 "entity_type": "Dependency",
+                "normalized_name": dep.normalized_name,
+                "ecosystem": dep.ecosystem,
+                "known_import_roots": list(dep.known_import_roots),
+                "specifiers": [s.model_dump(mode="json") for s in dep.specifiers],
                 "content_hash": doc_entity_hashes[dep.id],
                 "provenance": _provenance_dict(dep.provenance),
             },
             "relationships": {
                 "declared_by": [
-                    _edge_entry(
-                        e,
-                        source_doc_path=doc_path,
-                        registry=reg.entity_registry,
-                        direction="incoming",
-                    )
+                    _edge_render_proj(e, reg=reg, direction="incoming")
                     for e in declared_by
                 ],
                 "imported_by": [
-                    _edge_entry(
-                        e,
-                        source_doc_path=doc_path,
-                        registry=reg.entity_registry,
-                        direction="incoming",
-                    )
+                    _edge_render_proj(e, reg=reg, direction="incoming")
                     for e in imported_by
                 ],
             },
         }
+        return _DependencyRenderInputs(
+            doc_id=doc_id,
+            doc_path=doc_path,
+            doc_type="dependency",
+            entity_id=dep.id,
+            entity_ids=(dep.id,),
+            entity_content_hashes=sorted_entity_hashes,
+            aggregate_content_hash=aggregate_hash,
+            canonical_payload=canonical_payload,
+            render_input_hash=_canonical_sha256(canonical_payload),
+        )
 
+    def _render_dependency_doc_from_inputs(
+        self,
+        inputs: _DependencyRenderInputs,
+        *,
+        snapshot_id: str,
+        content_fingerprint: str,
+    ) -> Tuple[KnowledgeDocumentRecord, bytes]:
+        p = inputs.canonical_payload
+        doc_path = inputs.doc_path
+        pe = p["primary_entity"]
+        rels_in = p["relationships"]
+        declared_items = rels_in["declared_by"]
+        imported_items = rels_in["imported_by"]
+
+        frontmatter: Dict[str, Any] = {
+            **_base_envelope_from_payload(
+                p,
+                snapshot_id=snapshot_id,
+                content_fingerprint=content_fingerprint,
+            ),
+            "normalized_name": pe["normalized_name"],
+            "ecosystem": pe["ecosystem"],
+            "known_import_roots": list(pe["known_import_roots"]),
+            "specifiers": [dict(s) for s in pe["specifiers"]],
+            "primary_entity": {
+                "id": pe["id"],
+                "entity_type": "Dependency",
+                "content_hash": pe["content_hash"],
+                "provenance": dict(pe["provenance"]),
+            },
+            "relationships": {
+                "declared_by": [
+                    _edge_entry_from_proj(item, source_doc_path=doc_path)
+                    for item in declared_items
+                ],
+                "imported_by": [
+                    _edge_entry_from_proj(item, source_doc_path=doc_path)
+                    for item in imported_items
+                ],
+            },
+        }
+
+        pe_prov = pe["provenance"]
         lines: List[str] = [
-            f"# Dependency: `{dep.normalized_name}` (`{dep.ecosystem}`)",
+            f"# Dependency: `{pe['normalized_name']}` (`{pe['ecosystem']}`)",
             "",
-            f"- **ID**: `{dep.id}`",
-            f"- **Known Import Roots**: `{', '.join(dep.known_import_roots) or '-'}`",
-            f"- **Provenance**: `{dep.provenance.category}` via `{dep.provenance.extraction_method}`",
+            f"- **ID**: `{pe['id']}`",
+            f"- **Known Import Roots**: `{', '.join(pe['known_import_roots']) or '-'}`",
+            f"- **Provenance**: `{pe_prov['category']}` via `{pe_prov['extraction_method']}`",
             "",
             "## Declared By (`DECLARES`)",
             "",
         ]
-        if declared_by:
-            for e in declared_by:
-                cfg_link = _resolve_link(
-                    reg.entity_registry, doc_path, e.source_id, context=f"DECLARES '{e.id}' source"
-                )
+        if declared_items:
+            for item in declared_items:
+                cfg_link = _link_from_target_ref(doc_path, item["counterpart_ref"])
                 decls = ", ".join(
                     f"`{d['group']}:{d['specifier'] or '*'}`"
-                    for d in e.metadata.get("declarations", [])
+                    for d in item["metadata"].get("declarations", [])
                 )
                 lines.append(
-                    f"- [`{_md_escape_label(e.source_id)}`]({cfg_link}) (`{e.id}`, `{e.provenance.category}`): {decls}"
+                    f"- [`{_md_escape_label(item['source_id'])}`]({cfg_link}) (`{item['edge_id']}`, `{item['provenance']['category']}`): {decls}"
                 )
         else:
             lines.append("_No manifest declaration edges._")
 
         lines.extend(["", "## Imported By (`IMPORTS`)", ""])
-        if imported_by:
-            for e in imported_by:
-                mod_link = _resolve_link(
-                    reg.entity_registry, doc_path, e.source_id, context=f"IMPORTS '{e.id}' source"
-                )
-                obs_id = e.metadata.get("observation_id", "")
-                obs_link = _resolve_link(
-                    reg.entity_registry,
-                    doc_path,
-                    str(obs_id),
-                    context=f"IMPORTS '{e.id}' observation",
-                )
+        if imported_items:
+            for item in imported_items:
+                mod_link = _link_from_target_ref(doc_path, item["counterpart_ref"])
+                obs_link = _link_from_target_ref(doc_path, item["observation_ref"])
                 lines.append(
-                    f"- [`{_md_escape_label(e.source_id)}`]({mod_link}) at [`L{e.metadata.get('line_number')}`]({obs_link}) "
-                    f"(`{e.id}`, `{e.provenance.category}`, `{e.provenance.confidence}`)"
+                    f"- [`{_md_escape_label(item['source_id'])}`]({mod_link}) at [`L{item['metadata'].get('line_number')}`]({obs_link}) "
+                    f"(`{item['edge_id']}`, `{item['provenance']['category']}`, `{item['provenance']['confidence']}`)"
                 )
         else:
             lines.append("_Not directly imported by any resolved module observation._")
 
         payload = _render_yaml_document(frontmatter, lines)
         record = KnowledgeDocumentRecord(
-            doc_id=frontmatter["doc_id"],
+            doc_id=inputs.doc_id,
             doc_path=doc_path,
-            doc_type="dependency",
-            entity_ids=(dep.id,),
-            primary_entity_content_hash=doc_entity_hashes[dep.id],
-            aggregate_content_hash=aggregate_hash,
+            doc_type=inputs.doc_type,
+            entity_ids=inputs.entity_ids,
+            primary_entity_content_hash=pe["content_hash"],
+            aggregate_content_hash=inputs.aggregate_content_hash,
             document_sha256=_sha256_bytes(payload),
+            render_input_hash=inputs.render_input_hash,
         )
         return record, payload
 
-    def _render_module_doc(
+    def _render_dependency_doc(
+        self,
+        snapshot: RepositorySnapshot,
+        dep: DependencyEntity,
+        *,
+        reg: _RegistryState,
+        entity_hashes: Mapping[str, str],
+        edges_by_target: Mapping[str, Sequence[KnowledgeEdge]],
+    ) -> Tuple[KnowledgeDocumentRecord, bytes]:
+        inputs = self._build_dependency_render_inputs(
+            snapshot,
+            dep,
+            reg=reg,
+            entity_hashes=entity_hashes,
+            edges_by_target=edges_by_target,
+        )
+        return self._render_dependency_doc_from_inputs(
+            inputs,
+            snapshot_id=snapshot.id,
+            content_fingerprint=snapshot.content_fingerprint,
+        )
+
+    def _build_module_render_inputs(
         self,
         snapshot: RepositorySnapshot,
         mod: ModuleEntity,
@@ -2677,7 +3181,7 @@ class OKFSerializer:
         entity_hashes: Mapping[str, str],
         edges_by_source: Mapping[str, Sequence[KnowledgeEdge]],
         edges_by_target: Mapping[str, Sequence[KnowledgeEdge]],
-    ) -> Tuple[KnowledgeDocumentRecord, bytes]:
+    ) -> _ModuleRenderInputs:
         doc_path = reg.mod_doc_by_id[mod.id]
         doc_type: DocumentType = "test_module" if mod.is_test_file else "module"
 
@@ -2692,6 +3196,9 @@ class OKFSerializer:
             eid: entity_hashes[eid]
             for eid in (mod.id, *(s.id for s in symbols), *(o.id for o in mod.import_observations))
         }
+        sorted_entity_hashes = tuple(
+            (eid, doc_entity_hashes[eid]) for eid in sorted(doc_entity_hashes)
+        )
 
         contained_by = [
             e for e in edges_by_target.get(mod.id, ()) if e.relation_type == "CONTAINS"
@@ -2746,285 +3253,481 @@ class OKFSerializer:
             {
                 "doc_type": doc_type,
                 "primary_entity_id": mod.id,
-                "entity_hashes": [[eid, doc_entity_hashes[eid]] for eid in sorted(doc_entity_hashes)],
+                "entity_hashes": [[eid, chash] for eid, chash in sorted_entity_hashes],
                 "import_resolutions": [_resolution_projection(res) for res in resolutions],
                 "relationships": [_edge_projection(e) for e in doc_edges],
                 "file_inventory": [],
             }
         )
 
-        embedded_entities: List[Dict[str, Any]] = []
+        symbol_payloads: List[Dict[str, Any]] = []
         for sym in symbols:
-            embedded_entities.append(
+            parent_ref = (
+                tuple(
+                    _target_ref_proj(
+                        reg,
+                        sym.parent_symbol_id,
+                        context=f"Symbol '{sym.id}' parent_symbol_id",
+                    )
+                )
+                if sym.parent_symbol_id is not None
+                else None
+            )
+            sym_input = _SymbolRenderInputs(
+                id=sym.id,
+                module_id=sym.module_id,
+                kind=sym.kind,
+                name=sym.name,
+                qualified_name=sym.qualified_name,
+                start_line=sym.start_line,
+                end_line=sym.end_line,
+                parent_symbol_id=sym.parent_symbol_id,
+                parent_symbol_ref=parent_ref,
+                signature=sym.signature,
+                parameters=tuple(sym.parameters),
+                return_annotation=sym.return_annotation,
+                is_async=sym.is_async,
+                bases=tuple(sym.bases),
+                decorators=tuple(sym.decorators),
+                roles=tuple(sym.roles),
+                docstring=sym.docstring,
+                content_hash=doc_entity_hashes[sym.id],
+                anchor=reg.entity_registry[sym.id].anchor,
+                provenance=_provenance_dict(sym.provenance),
+            )
+            symbol_payloads.append(
                 {
-                    "id": sym.id,
-                    "entity_type": "Symbol",
-                    "kind": sym.kind,
-                    "qualified_name": sym.qualified_name,
-                    "content_hash": doc_entity_hashes[sym.id],
-                    "anchor": reg.entity_registry[sym.id].anchor,
-                    "provenance": _provenance_dict(sym.provenance),
+                    "id": sym_input.id,
+                    "module_id": sym_input.module_id,
+                    "kind": sym_input.kind,
+                    "name": sym_input.name,
+                    "qualified_name": sym_input.qualified_name,
+                    "start_line": sym_input.start_line,
+                    "end_line": sym_input.end_line,
+                    "parent_symbol_id": sym_input.parent_symbol_id,
+                    "parent_symbol_ref": (
+                        list(sym_input.parent_symbol_ref)
+                        if sym_input.parent_symbol_ref is not None
+                        else None
+                    ),
+                    "signature": sym_input.signature,
+                    "parameters": list(sym_input.parameters),
+                    "return_annotation": sym_input.return_annotation,
+                    "is_async": sym_input.is_async,
+                    "bases": list(sym_input.bases),
+                    "decorators": list(sym_input.decorators),
+                    "roles": list(sym_input.roles),
+                    "docstring": sym_input.docstring,
+                    "content_hash": sym_input.content_hash,
+                    "anchor": sym_input.anchor,
+                    "provenance": dict(sym_input.provenance),
                 }
             )
-        for obs in mod.import_observations:
+
+        observation_payloads = [
+            {
+                "id": obs.id,
+                "module": obs.module,
+                "bindings": [
+                    [b.binding_ordinal, b.imported_name, b.local_alias]
+                    for b in obs.bindings
+                ],
+                "is_from_import": obs.is_from_import,
+                "level": obs.level,
+                "line_number": obs.line_number,
+                "content_hash": doc_entity_hashes[obs.id],
+                "anchor": reg.entity_registry[obs.id].anchor,
+                "provenance": _provenance_dict(obs.provenance),
+            }
+            for obs in mod.import_observations
+        ]
+
+        resolution_payloads = [
+            {
+                "resolution": res.model_dump(mode="json"),
+                "anchor": reg.entity_registry[res.resolution_id].anchor,
+                "resolved_target_ref": (
+                    _target_ref_proj(
+                        reg,
+                        res.resolved_symbol_id or res.target_id,
+                        context=f"ImportResolution '{res.resolution_id}'",
+                    )
+                    if res.target_id is not None
+                    else None
+                ),
+                "candidate_target_refs": [
+                    _target_ref_proj(
+                        reg,
+                        cid,
+                        context=f"ImportResolution {res.resolution_id} candidate",
+                    )
+                    for cid in res.candidate_target_ids
+                ],
+            }
+            for res in resolutions
+        ]
+
+        doc_id = f"doc:{snapshot.repository.id}:{doc_path}"
+        canonical_payload: Dict[str, Any] = {
+            "okf_version": OKF_VERSION,
+            "doc_id": doc_id,
+            "doc_path": doc_path,
+            "doc_type": doc_type,
+            "repo_id": snapshot.repository.id,
+            "commit_sha": snapshot.commit_sha,
+            "schema_version": snapshot.schema_version,
+            "scanner_version": snapshot.scanner_version,
+            "entity_id": mod.id,
+            "entity_ids": list(entity_ids),
+            "entity_content_hashes": [
+                [eid, chash] for eid, chash in sorted_entity_hashes
+            ],
+            "aggregate_content_hash": aggregate_hash,
+            "primary_entity": {
+                "id": mod.id,
+                "entity_type": "Module",
+                "file_path": mod.file_path,
+                "module_name": mod.module_name,
+                "language": mod.language,
+                "size_bytes": mod.size_bytes,
+                "line_count": mod.line_count,
+                "is_test_file": mod.is_test_file,
+                "test_framework": mod.test_framework,
+                "parse_error": mod.parse_error,
+                "directory_id": mod.directory_id,
+                "docstring": mod.docstring,
+                "content_hash": doc_entity_hashes[mod.id],
+                "provenance": _provenance_dict(mod.provenance),
+            },
+            "symbols": symbol_payloads,
+            "import_observations": observation_payloads,
+            "import_resolutions": resolution_payloads,
+            "relationships": {
+                "contained_by": (
+                    _edge_render_proj(contained_by[0], reg=reg, direction="incoming")
+                    if contained_by
+                    else None
+                ),
+                "defines": [
+                    _edge_render_proj(e, reg=reg, direction="outgoing")
+                    for e in defines_edges
+                ],
+                "imports": [
+                    _edge_render_proj(e, reg=reg, direction="outgoing")
+                    for e in imports_edges
+                ],
+                "imported_by": [
+                    _edge_render_proj(e, reg=reg, direction="incoming")
+                    for e in imported_by_edges
+                ],
+                "tests": [
+                    {
+                        "edge": _edge_render_proj(e, reg=reg, direction="outgoing"),
+                        "source_ref": _target_ref_proj(
+                            reg, e.source_id, context=f"TESTS '{e.id}' source"
+                        ),
+                        "target_ref": _target_ref_proj(
+                            reg, e.target_id, context=f"TESTS '{e.id}' target"
+                        ),
+                    }
+                    for e in tests_outgoing
+                ],
+                "tested_by": [
+                    {
+                        "edge": _edge_render_proj(e, reg=reg, direction="incoming"),
+                        "source_ref": _target_ref_proj(
+                            reg, e.source_id, context=f"TESTS '{e.id}' source"
+                        ),
+                        "target_ref": _target_ref_proj(
+                            reg, e.target_id, context=f"TESTS '{e.id}' target"
+                        ),
+                    }
+                    for e in tests_incoming
+                ],
+            },
+        }
+        return _ModuleRenderInputs(
+            doc_id=doc_id,
+            doc_path=doc_path,
+            doc_type=doc_type,
+            entity_id=mod.id,
+            entity_ids=tuple(entity_ids),
+            entity_content_hashes=sorted_entity_hashes,
+            aggregate_content_hash=aggregate_hash,
+            canonical_payload=canonical_payload,
+            render_input_hash=_canonical_sha256(canonical_payload),
+        )
+
+    def _render_module_doc_from_inputs(
+        self,
+        inputs: _ModuleRenderInputs,
+        *,
+        snapshot_id: str,
+        content_fingerprint: str,
+    ) -> Tuple[KnowledgeDocumentRecord, bytes]:
+        p = inputs.canonical_payload
+        doc_path = inputs.doc_path
+        pe = p["primary_entity"]
+        symbols_in = p["symbols"]
+        observations_in = p["import_observations"]
+        resolutions_in = p["import_resolutions"]
+        rels_in = p["relationships"]
+        contained_by_item = rels_in["contained_by"]
+        defines_items = rels_in["defines"]
+        imports_items = rels_in["imports"]
+        imported_by_items = rels_in["imported_by"]
+        tests_out_items = rels_in["tests"]
+        tests_in_items = rels_in["tested_by"]
+
+        embedded_entities: List[Dict[str, Any]] = []
+        for sym in symbols_in:
             embedded_entities.append(
                 {
-                    "id": obs.id,
+                    "id": sym["id"],
+                    "entity_type": "Symbol",
+                    "kind": sym["kind"],
+                    "qualified_name": sym["qualified_name"],
+                    "content_hash": sym["content_hash"],
+                    "anchor": sym["anchor"],
+                    "provenance": dict(sym["provenance"]),
+                }
+            )
+        for obs in observations_in:
+            embedded_entities.append(
+                {
+                    "id": obs["id"],
                     "entity_type": "ImportObservation",
-                    "line_number": obs.line_number,
-                    "content_hash": doc_entity_hashes[obs.id],
-                    "anchor": reg.entity_registry[obs.id].anchor,
-                    "provenance": _provenance_dict(obs.provenance),
+                    "line_number": obs["line_number"],
+                    "content_hash": obs["content_hash"],
+                    "anchor": obs["anchor"],
+                    "provenance": dict(obs["provenance"]),
                 }
             )
 
         rels: Dict[str, Any] = {
             "defines": [
-                _edge_entry(
-                    e,
-                    source_doc_path=doc_path,
-                    registry=reg.entity_registry,
-                    direction="outgoing",
-                )
-                for e in defines_edges
+                _edge_entry_from_proj(item, source_doc_path=doc_path)
+                for item in defines_items
             ],
             "imports": [
-                _edge_entry(
-                    e,
-                    source_doc_path=doc_path,
-                    registry=reg.entity_registry,
-                    direction="outgoing",
-                )
-                for e in imports_edges
+                _edge_entry_from_proj(item, source_doc_path=doc_path)
+                for item in imports_items
             ],
             "imported_by": [
-                _edge_entry(
-                    e,
-                    source_doc_path=doc_path,
-                    registry=reg.entity_registry,
-                    direction="incoming",
-                )
-                for e in imported_by_edges
+                _edge_entry_from_proj(item, source_doc_path=doc_path)
+                for item in imported_by_items
             ],
             "tests": [
-                _edge_entry(
-                    e,
-                    source_doc_path=doc_path,
-                    registry=reg.entity_registry,
-                    direction="outgoing",
-                )
-                for e in tests_outgoing
+                _edge_entry_from_proj(item["edge"], source_doc_path=doc_path)
+                for item in tests_out_items
             ],
             "tested_by": [
-                _edge_entry(
-                    e,
-                    source_doc_path=doc_path,
-                    registry=reg.entity_registry,
-                    direction="incoming",
-                )
-                for e in tests_incoming
+                _edge_entry_from_proj(item["edge"], source_doc_path=doc_path)
+                for item in tests_in_items
             ],
         }
-        if contained_by:
-            rels["contained_by"] = _edge_entry(
-                contained_by[0],
-                source_doc_path=doc_path,
-                registry=reg.entity_registry,
-                direction="incoming",
+        if contained_by_item is not None:
+            rels["contained_by"] = _edge_entry_from_proj(
+                contained_by_item, source_doc_path=doc_path
             )
 
         frontmatter: Dict[str, Any] = {
-            **self._base_envelope(
-                snapshot,
-                doc_path=doc_path,
-                doc_type=doc_type,
-                primary_id=mod.id,
-                entity_ids=entity_ids,
-                doc_entity_hashes=doc_entity_hashes,
-                aggregate_hash=aggregate_hash,
+            **_base_envelope_from_payload(
+                p,
+                snapshot_id=snapshot_id,
+                content_fingerprint=content_fingerprint,
             ),
-            "file_path": mod.file_path,
-            "module_name": mod.module_name,
-            "language": mod.language,
-            "size_bytes": mod.size_bytes,
-            "line_count": mod.line_count,
-            "is_test_file": mod.is_test_file,
-            "test_framework": mod.test_framework,
-            "parse_error": mod.parse_error,
-            "directory_id": mod.directory_id,
+            "file_path": pe["file_path"],
+            "module_name": pe["module_name"],
+            "language": pe["language"],
+            "size_bytes": pe["size_bytes"],
+            "line_count": pe["line_count"],
+            "is_test_file": pe["is_test_file"],
+            "test_framework": pe["test_framework"],
+            "parse_error": pe["parse_error"],
+            "directory_id": pe["directory_id"],
             "primary_entity": {
-                "id": mod.id,
+                "id": pe["id"],
                 "entity_type": "Module",
-                "content_hash": doc_entity_hashes[mod.id],
-                "provenance": _provenance_dict(mod.provenance),
+                "content_hash": pe["content_hash"],
+                "provenance": dict(pe["provenance"]),
             },
             "embedded_entities": embedded_entities,
-            "import_resolutions": [res.model_dump(mode="json") for res in resolutions],
+            "import_resolutions": [dict(item["resolution"]) for item in resolutions_in],
             "relationships": rels,
         }
 
+        pe_prov = pe["provenance"]
         lines: List[str] = [
-            f"# {'Test ' if mod.is_test_file else ''}Module: `{mod.file_path}`",
+            f"# {'Test ' if pe['is_test_file'] else ''}Module: `{pe['file_path']}`",
             "",
-            f"- **ID**: `{mod.id}`",
-            f"- **Module Name**: `{mod.module_name}`",
-            f"- **Test Module**: `{mod.is_test_file}` (`{mod.test_framework or '-'}`)",
-            f"- **Provenance**: `{mod.provenance.category}` via `{mod.provenance.extraction_method}`",
+            f"- **ID**: `{pe['id']}`",
+            f"- **Module Name**: `{pe['module_name']}`",
+            f"- **Test Module**: `{pe['is_test_file']}` (`{pe['test_framework'] or '-'}`)",
+            f"- **Provenance**: `{pe_prov['category']}` via `{pe_prov['extraction_method']}`",
         ]
-        if contained_by:
-            cb_edge = contained_by[0]
-            cb_link = _resolve_link(
-                reg.entity_registry,
-                doc_path,
-                cb_edge.source_id,
-                context=f"CONTAINS '{cb_edge.id}' source",
-            )
+        if contained_by_item is not None:
+            cb_link = _link_from_target_ref(doc_path, contained_by_item["counterpart_ref"])
             lines.append(
-                f"- **Contained By**: [`{_md_escape_label(cb_edge.source_id)}`]({cb_link}) (`{cb_edge.id}`)"
+                f"- **Contained By**: [`{_md_escape_label(contained_by_item['source_id'])}`]({cb_link}) (`{contained_by_item['edge_id']}`)"
             )
-        if mod.parse_error:
-            lines.extend(["", "**Parse Error**:", "", *_fenced_block(mod.parse_error)])
-        if mod.docstring:
-            lines.extend(["", "**Module Docstring**:", "", *_fenced_block(mod.docstring)])
+        if pe["parse_error"]:
+            lines.extend(["", "**Parse Error**:", "", *_fenced_block(pe["parse_error"])])
+        if pe["docstring"]:
+            lines.extend(["", "**Module Docstring**:", "", *_fenced_block(pe["docstring"])])
 
-        defines_by_target = {e.target_id: e for e in defines_edges}
+        defines_by_target = {item["target_id"]: item for item in defines_items}
 
         lines.extend(["", "## Defined Symbols (`DEFINES`)", ""])
-        if symbols:
-            for sym in symbols:
-                sym_anchor_id = (reg.entity_registry[sym.id].anchor or "").lstrip("#")
-                def_edge = defines_by_target.get(sym.id)
+        if symbols_in:
+            for sym in symbols_in:
+                sym_anchor_id = (sym["anchor"] or "").lstrip("#")
+                def_edge = defines_by_target.get(sym["id"])
+                sym_prov = sym["provenance"]
                 lines.append(f'<a id="{sym_anchor_id}"></a>')
-                lines.append(f"### `{sym.kind}` `{sym.qualified_name}`")
+                lines.append(f"### `{sym['kind']}` `{sym['qualified_name']}`")
                 lines.append("")
-                lines.append(f"- **ID**: `{sym.id}`")
+                lines.append(f"- **ID**: `{sym['id']}`")
                 if def_edge is not None:
                     lines.append(
-                        f"- **DEFINES Edge**: `{def_edge.id}` (`{def_edge.provenance.category}`, "
-                        f"lines `{sym.start_line}`–`{sym.end_line or sym.start_line}`)"
+                        f"- **DEFINES Edge**: `{def_edge['edge_id']}` (`{def_edge['provenance']['category']}`, "
+                        f"lines `{sym['start_line']}`–`{sym['end_line'] or sym['start_line']}`)"
                     )
                 lines.append(
-                    f"- **Provenance**: `{sym.provenance.category}` via `{sym.provenance.extraction_method}`"
+                    f"- **Provenance**: `{sym_prov['category']}` via `{sym_prov['extraction_method']}`"
                 )
-                if sym.parent_symbol_id is not None:
-                    parent_link = _resolve_link(
-                        reg.entity_registry,
-                        doc_path,
-                        sym.parent_symbol_id,
-                        context=f"Symbol '{sym.id}' parent_symbol_id",
-                    )
+                if sym["parent_symbol_id"] is not None:
+                    parent_link = _link_from_target_ref(doc_path, sym["parent_symbol_ref"])
                     lines.append(
-                        f"- **Parent Symbol**: [`{_md_escape_label(sym.parent_symbol_id)}`]({parent_link})"
+                        f"- **Parent Symbol**: [`{_md_escape_label(sym['parent_symbol_id'])}`]({parent_link})"
                     )
-                if sym.signature:
-                    lines.append(f"- **Signature**: `{sym.signature}`")
-                if sym.roles:
-                    lines.append(f"- **Roles**: `{', '.join(sym.roles)}`")
-                if sym.docstring:
-                    lines.extend(["", *_fenced_block(sym.docstring)])
+                if sym["signature"]:
+                    lines.append(f"- **Signature**: `{sym['signature']}`")
+                if sym["roles"]:
+                    lines.append(f"- **Roles**: `{', '.join(sym['roles'])}`")
+                if sym["docstring"]:
+                    lines.extend(["", *_fenced_block(sym["docstring"])])
                 lines.append("")
         else:
             lines.append("_No symbols defined._")
 
-        res_by_obs: Dict[str, List[ImportResolution]] = defaultdict(list)
-        for res in resolutions:
-            res_by_obs[res.observation_id].append(res)
+        res_by_obs: Dict[str, List[Mapping[str, Any]]] = defaultdict(list)
+        for item in resolutions_in:
+            res_by_obs[item["resolution"]["observation_id"]].append(item)
 
         lines.extend(["", "## Import Observations & Resolutions (`IMPORTS`)", ""])
-        if mod.import_observations:
-            for obs in mod.import_observations:
-                obs_anchor_id = (reg.entity_registry[obs.id].anchor or "").lstrip("#")
+        if observations_in:
+            for obs in observations_in:
+                obs_anchor_id = (obs["anchor"] or "").lstrip("#")
                 lines.append(f'<a id="{obs_anchor_id}"></a>')
                 lines.append(
-                    f"- **Line {obs.line_number}** (`{obs.id}`, `{obs.provenance.category}`): "
-                    f"`module={obs.module or '.'}`, `level={obs.level}`, `from={obs.is_from_import}`"
+                    f"- **Line {obs['line_number']}** (`{obs['id']}`, `{obs['provenance']['category']}`): "
+                    f"`module={obs['module'] or '.'}`, `level={obs['level']}`, `from={obs['is_from_import']}`"
                 )
-                for res in res_by_obs.get(obs.id, ()):
-                    res_anchor_id = (reg.entity_registry[res.resolution_id].anchor or "").lstrip("#")
-                    if res.target_id is not None:
-                        tgt_id = res.resolved_symbol_id or res.target_id
-                        tgt_link = _resolve_link(
-                            reg.entity_registry,
-                            doc_path,
-                            tgt_id,
-                            context=f"ImportResolution '{res.resolution_id}'",
+                for res_item in res_by_obs.get(obs["id"], ()):
+                    res = res_item["resolution"]
+                    res_prov = res["provenance"]
+                    res_anchor_id = (res_item["anchor"] or "").lstrip("#")
+                    if res["target_id"] is not None:
+                        tgt_id = res["resolved_symbol_id"] or res["target_id"]
+                        tgt_link = _link_from_target_ref(
+                            doc_path, res_item["resolved_target_ref"]
                         )
                         target_desc = f"[`{_md_escape_label(tgt_id)}`]({tgt_link})"
-                    elif res.target_kind == "ambiguous":
+                    elif res["target_kind"] == "ambiguous":
                         cand_links = ", ".join(
-                            f"[`{_md_escape_label(cid)}`]({_resolve_link(reg.entity_registry, doc_path, cid, context=f'ImportResolution {res.resolution_id} candidate')})"
-                            for cid in res.candidate_target_ids
+                            f"[`{_md_escape_label(ref[0])}`]({_link_from_target_ref(doc_path, ref)})"
+                            for ref in res_item["candidate_target_refs"]
                         )
                         target_desc = f"ambiguous candidates: {cand_links}"
                     else:
-                        target_desc = f"`{res.resolved_module_name or res.unresolved_reason or res.target_kind}`"
+                        target_desc = f"`{res['resolved_module_name'] or res['unresolved_reason'] or res['target_kind']}`"
 
                     lines.append(
-                        f'  - <a id="{res_anchor_id}"></a>`{res.imported_name}` (`{res.target_kind}` -> {target_desc}, '
-                        f"`{res.provenance.category}`, `{res.provenance.confidence}`, `{res.provenance.rule}`)"
+                        f'  - <a id="{res_anchor_id}"></a>`{res["imported_name"]}` (`{res["target_kind"]}` -> {target_desc}, '
+                        f"`{res_prov['category']}`, `{res_prov['confidence']}`, `{res_prov['rule']}`)"
                     )
         else:
             lines.append("_No imports observed._")
 
-        if imports_edges:
+        if imports_items:
             lines.extend(["", "### Outgoing `IMPORTS` Edges", ""])
-            for e in imports_edges:
-                tgt_link = _resolve_link(
-                    reg.entity_registry, doc_path, e.target_id, context=f"IMPORTS '{e.id}' target"
-                )
+            for item in imports_items:
+                tgt_link = _link_from_target_ref(doc_path, item["counterpart_ref"])
                 lines.append(
-                    f"- [`{_md_escape_label(e.target_id)}`]({tgt_link}) (`{e.id}`, `{e.provenance.category}`, `{e.provenance.confidence}`)"
+                    f"- [`{_md_escape_label(item['target_id'])}`]({tgt_link}) (`{item['edge_id']}`, `{item['provenance']['category']}`, `{item['provenance']['confidence']}`)"
                 )
 
-        if imported_by_edges:
+        if imported_by_items:
             lines.extend(["", "### Imported By (`IMPORTS`)", ""])
-            for e in imported_by_edges:
-                src_link = _resolve_link(
-                    reg.entity_registry, doc_path, e.source_id, context=f"IMPORTS '{e.id}' source"
-                )
+            for item in imported_by_items:
+                src_link = _link_from_target_ref(doc_path, item["counterpart_ref"])
                 lines.append(
-                    f"- [`{_md_escape_label(e.source_id)}`]({src_link}) (`{e.id}`, `{e.provenance.category}`)"
+                    f"- [`{_md_escape_label(item['source_id'])}`]({src_link}) (`{item['edge_id']}`, `{item['provenance']['category']}`)"
                 )
 
-        if tests_outgoing:
+        if tests_out_items:
             lines.extend(["", "## Tested Targets (`TESTS`)", ""])
-            for e in tests_outgoing:
-                src_link = _resolve_link(
-                    reg.entity_registry, doc_path, e.source_id, context=f"TESTS '{e.id}' source"
-                )
-                tgt_link = _resolve_link(
-                    reg.entity_registry, doc_path, e.target_id, context=f"TESTS '{e.id}' target"
-                )
+            for item in tests_out_items:
+                edge_p = item["edge"]
+                src_link = _link_from_target_ref(doc_path, item["source_ref"])
+                tgt_link = _link_from_target_ref(doc_path, item["target_ref"])
                 lines.append(
-                    f"- [`{_md_escape_label(e.source_id)}`]({src_link}) → [`{_md_escape_label(e.target_id)}`]({tgt_link}) "
-                    f"(`{e.id}`, `{e.provenance.category}`, `{e.provenance.confidence}`, `{e.provenance.rule}`)"
+                    f"- [`{_md_escape_label(edge_p['source_id'])}`]({src_link}) → [`{_md_escape_label(edge_p['target_id'])}`]({tgt_link}) "
+                    f"(`{edge_p['edge_id']}`, `{edge_p['provenance']['category']}`, `{edge_p['provenance']['confidence']}`, `{edge_p['provenance']['rule']}`)"
                 )
 
-        if tests_incoming:
+        if tests_in_items:
             lines.extend(["", "## Covered By Tests (`TESTS`)", ""])
-            for e in tests_incoming:
-                src_link = _resolve_link(
-                    reg.entity_registry, doc_path, e.source_id, context=f"TESTS '{e.id}' source"
-                )
-                tgt_link = _resolve_link(
-                    reg.entity_registry, doc_path, e.target_id, context=f"TESTS '{e.id}' target"
-                )
+            for item in tests_in_items:
+                edge_p = item["edge"]
+                src_link = _link_from_target_ref(doc_path, item["source_ref"])
+                tgt_link = _link_from_target_ref(doc_path, item["target_ref"])
                 lines.append(
-                    f"- [`{_md_escape_label(e.source_id)}`]({src_link}) → [`{_md_escape_label(e.target_id)}`]({tgt_link}) "
-                    f"(`{e.id}`, `{e.provenance.category}`, `{e.provenance.confidence}`)"
+                    f"- [`{_md_escape_label(edge_p['source_id'])}`]({src_link}) → [`{_md_escape_label(edge_p['target_id'])}`]({tgt_link}) "
+                    f"(`{edge_p['edge_id']}`, `{edge_p['provenance']['category']}`, `{edge_p['provenance']['confidence']}`)"
                 )
 
         payload = _render_yaml_document(frontmatter, lines)
         record = KnowledgeDocumentRecord(
-            doc_id=frontmatter["doc_id"],
+            doc_id=inputs.doc_id,
             doc_path=doc_path,
-            doc_type=doc_type,
-            entity_ids=tuple(entity_ids),
-            primary_entity_content_hash=doc_entity_hashes[mod.id],
-            aggregate_content_hash=aggregate_hash,
+            doc_type=inputs.doc_type,
+            entity_ids=inputs.entity_ids,
+            primary_entity_content_hash=pe["content_hash"],
+            aggregate_content_hash=inputs.aggregate_content_hash,
             document_sha256=_sha256_bytes(payload),
+            render_input_hash=inputs.render_input_hash,
         )
         return record, payload
+
+    def _render_module_doc(
+        self,
+        snapshot: RepositorySnapshot,
+        mod: ModuleEntity,
+        *,
+        symbols: Sequence[SymbolEntity],
+        resolutions: Sequence[ImportResolution],
+        reg: _RegistryState,
+        entity_hashes: Mapping[str, str],
+        edges_by_source: Mapping[str, Sequence[KnowledgeEdge]],
+        edges_by_target: Mapping[str, Sequence[KnowledgeEdge]],
+    ) -> Tuple[KnowledgeDocumentRecord, bytes]:
+        inputs = self._build_module_render_inputs(
+            snapshot,
+            mod,
+            symbols=symbols,
+            resolutions=resolutions,
+            reg=reg,
+            entity_hashes=entity_hashes,
+            edges_by_source=edges_by_source,
+            edges_by_target=edges_by_target,
+        )
+        return self._render_module_doc_from_inputs(
+            inputs,
+            snapshot_id=snapshot.id,
+            content_fingerprint=snapshot.content_fingerprint,
+        )
 
 
 __all__ = [
