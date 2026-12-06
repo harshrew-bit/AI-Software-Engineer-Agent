@@ -1,15 +1,22 @@
-"""Unit tests for M2D.2 OKF serializer and validator."""
+"""Unit and filesystem integration tests for M2D.2 / M2D.3 OKF serializer and validator."""
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
+import os
+import shutil
+import stat
+import threading
+import time
 from pathlib import Path
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, List, Tuple
 
 import pytest
 import yaml
 
+import app.knowledge.okf_serializer as okf_mod
 from app.knowledge.builder import KnowledgeGraphBuilder
 from app.knowledge.hashing import fact_hash, import_observation_hash, inference_hash
 from app.knowledge.ids import make_edge_id
@@ -20,8 +27,11 @@ from app.knowledge.okf_serializer import (
     OKFValidationError,
     _allocate_anchor,
     _allocate_doc_path,
+    _artifact_prefix_for_target,
     _edge_projection,
+    _get_in_process_export_lock,
     _sanitize_slug,
+    _validate_and_resolve_output_dir,
     compute_relative_link,
     validate_okf_directory,
 )
@@ -996,3 +1006,916 @@ def test_validate_okf_directory_rejects_missing_anchor_key_in_entity_registry(
             f"Entity registry mismatch for '{target_eid}'" in err
             for err in rep_with_snap.errors
         )
+
+
+def _build_minimal_snapshot(tmp_path: Path, name: str = "m2d3_repo") -> Tuple[Path, Any]:
+    repo = tmp_path / name
+    (repo / "app").mkdir(parents=True, exist_ok=True)
+    (repo / "app" / "mod.py").write_text("def hello() -> int:\n    return 42\n", encoding="utf-8")
+    return repo, KnowledgeGraphBuilder().build(repo)
+
+
+def _snapshot_tree_bytes(root: Path) -> Dict[str, bytes]:
+    return {
+        p.relative_to(root).as_posix(): p.read_bytes()
+        for p in sorted(root.rglob("*"))
+        if p.is_file() and not p.is_symlink()
+    }
+
+
+def test_lock_timeout_validation_rejects_invalid_and_overflowing_inputs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    _, snapshot = _build_minimal_snapshot(tmp_path)
+    out_dir = tmp_path / "out_dir"
+
+    recovery_called = False
+
+    def _forbid_recovery(*_args: Any, **_kwargs: Any) -> None:
+        nonlocal recovery_called
+        recovery_called = True
+        raise AssertionError("Recovery must not run when timeout validation fails")
+
+    monkeypatch.setattr(okf_mod, "_recover_and_prepare_output_dir", _forbid_recovery)
+
+    invalid_timeouts: List[Any] = [
+        10**400,
+        -10**400,
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        -0.001,
+        -1,
+        True,
+        False,
+        "5.0",
+        None,
+    ]
+    for bad_timeout in invalid_timeouts:
+        with pytest.raises(ValueError):
+            OKFSerializer().serialize(snapshot, out_dir, lock_timeout_seconds=bad_timeout)
+
+    assert not recovery_called
+    assert not out_dir.exists()
+    assert list(tmp_path.glob(".okf_*")) == []
+
+    monkeypatch.undo()
+    # Valid finite non-negative int and float timeouts (including 0 fail-fast) work
+    res_zero = OKFSerializer().serialize(snapshot, out_dir, lock_timeout_seconds=0)
+    assert res_zero.validation.is_valid
+    res_float = OKFSerializer().serialize(snapshot, out_dir, lock_timeout_seconds=0.5)
+    assert res_float.validation.is_valid
+
+
+def test_lock_timeout_accepts_large_finite_and_bounded_slice_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    _, snapshot = _build_minimal_snapshot(tmp_path)
+    out_dir = tmp_path / "large_timeout_out"
+
+    # Very large finite timeout exceeding threading.TIMEOUT_MAX succeeds on uncontended lock
+    res = OKFSerializer().serialize(
+        snapshot, out_dir, lock_timeout_seconds=threading.TIMEOUT_MAX + 1000.0
+    )
+    assert res.validation.is_valid
+
+    # Mock a small threading.TIMEOUT_MAX (< 1.0) and verify bounded-slice retry semantics
+    canonical = _validate_and_resolve_output_dir(out_dir)
+    real_lock = _get_in_process_export_lock(canonical)
+    recorded_slices: List[float] = []
+    first_slice_finished = threading.Event()
+
+    class _SliceSpyLock:
+        def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+            if blocking and timeout >= 0:
+                recorded_slices.append(timeout)
+                assert 0.0 < timeout <= 0.05
+            if timeout < 0:
+                return real_lock.acquire(blocking=blocking)
+            acquired = real_lock.acquire(blocking=blocking, timeout=timeout)
+            if not acquired:
+                first_slice_finished.set()
+            return acquired
+
+        def release(self) -> None:
+            real_lock.release()
+
+    monkeypatch.setattr(threading, "TIMEOUT_MAX", 0.05)
+    monkeypatch.setattr(okf_mod, "_get_in_process_export_lock", lambda _p: _SliceSpyLock())
+
+    assert real_lock.acquire(blocking=False)
+
+    def _release_after_first_slice() -> None:
+        if first_slice_finished.wait(timeout=2.0):
+            time.sleep(0.01)
+        real_lock.release()
+
+    releaser = threading.Thread(target=_release_after_first_slice)
+    releaser.start()
+    try:
+        res2 = OKFSerializer().serialize(snapshot, out_dir, lock_timeout_seconds=0.5)
+        assert res2.validation.is_valid
+    finally:
+        releaser.join(timeout=2.0)
+
+    assert len(recorded_slices) >= 2
+    assert all(0.0 < s <= 0.05 for s in recorded_slices)
+
+    # Contended lock exceeding deadline raises OKFSerializationError without OverflowError
+    recorded_slices.clear()
+    assert real_lock.acquire(blocking=False)
+    try:
+        with pytest.raises(OKFSerializationError, match="Timed out acquiring in-process OKF export lock"):
+            OKFSerializer().serialize(snapshot, out_dir, lock_timeout_seconds=0.07)
+    finally:
+        real_lock.release()
+
+    assert len(recorded_slices) >= 1
+    assert all(0.0 < s <= 0.05 for s in recorded_slices)
+
+
+def test_target_validation_rejects_symlinks_regular_files_and_root_before_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    _, snapshot = _build_minimal_snapshot(tmp_path)
+
+    recovery_called = False
+
+    def _spy_recovery(*_args: Any, **_kwargs: Any) -> None:
+        nonlocal recovery_called
+        recovery_called = True
+
+    monkeypatch.setattr(okf_mod, "_recover_and_prepare_output_dir", _spy_recovery)
+
+    # 1. Valid symlink to directory
+    real_dir = tmp_path / "real_dir"
+    real_dir.mkdir()
+    (real_dir / "keep.txt").write_text("keep", encoding="utf-8")
+    sym_dir = tmp_path / "sym_to_dir"
+    sym_dir.symlink_to(real_dir)
+    with pytest.raises(OKFSerializationError, match="cannot be a symlink"):
+        OKFSerializer().serialize(snapshot, sym_dir)
+    assert sym_dir.is_symlink()
+    assert (real_dir / "keep.txt").read_text(encoding="utf-8") == "keep"
+
+    # 2. Valid symlink to regular file
+    real_file = tmp_path / "real_file.txt"
+    real_file.write_text("unchanged", encoding="utf-8")
+    sym_file = tmp_path / "sym_to_file"
+    sym_file.symlink_to(real_file)
+    with pytest.raises(OKFSerializationError, match="cannot be a symlink"):
+        OKFSerializer().serialize(snapshot, sym_file)
+    assert sym_file.is_symlink()
+    assert real_file.read_text(encoding="utf-8") == "unchanged"
+
+    # 3. Broken (dangling) symlink
+    broken_sym = tmp_path / "broken_symlink"
+    broken_sym.symlink_to(tmp_path / "does_not_exist_target")
+    with pytest.raises(OKFSerializationError, match="cannot be a symlink"):
+        OKFSerializer().serialize(snapshot, broken_sym)
+    assert broken_sym.is_symlink()
+
+    # 4. Regular file target (even with stale recovery artifacts in parent)
+    reg_target = tmp_path / "regular_target"
+    reg_target.write_bytes(b"original-bytes")
+    fake_prefix = _artifact_prefix_for_target(reg_target.resolve())
+    stale_backup = tmp_path / f"{fake_prefix}.backup.1.abcd"
+    stale_backup.mkdir()
+    with pytest.raises(OKFSerializationError, match="is not a directory"):
+        OKFSerializer().serialize(snapshot, reg_target)
+    assert reg_target.read_bytes() == b"original-bytes"
+    assert stale_backup.is_dir()
+
+    # 5. Filesystem root target
+    for root_target in ("/", Path("/")):
+        with pytest.raises(OKFSerializationError, match="filesystem root"):
+            OKFSerializer().serialize(snapshot, root_target)
+
+    # Recovery must never have been entered for any invalid target above
+    assert not recovery_called
+    assert list(tmp_path.glob("*.lock")) == []
+
+
+def test_canonical_target_consistency_across_symlinked_parent_paths(tmp_path: Path):
+    _, snapshot = _build_minimal_snapshot(tmp_path)
+    real_parent = tmp_path / "real_parent"
+    real_parent.mkdir()
+    link_parent = tmp_path / "link_parent"
+    link_parent.symlink_to(real_parent)
+
+    real_target = real_parent / "okf_out"
+    via_link_target = link_parent / "okf_out"
+
+    canon_real = _validate_and_resolve_output_dir(real_target)
+    canon_link = _validate_and_resolve_output_dir(via_link_target)
+    assert canon_real == canon_link
+    assert _artifact_prefix_for_target(canon_real) == _artifact_prefix_for_target(canon_link)
+
+    # Holding the lock via real_target blocks an export targeting via_link_target (same lock identity)
+    in_proc_lock = _get_in_process_export_lock(canon_real)
+    assert in_proc_lock.acquire(blocking=False)
+    try:
+        with pytest.raises(OKFSerializationError, match="Timed out acquiring in-process OKF export lock"):
+            OKFSerializer().serialize(snapshot, via_link_target, lock_timeout_seconds=0.0)
+    finally:
+        in_proc_lock.release()
+
+    res = OKFSerializer().serialize(snapshot, via_link_target)
+    assert res.output_dir == canon_real
+    assert res.manifest_path == canon_real / "okf_manifest.json"
+    assert validate_okf_directory(real_target, snapshot=snapshot).is_valid
+
+
+def test_export_replaces_entire_output_dir_including_non_markdown_while_preserving_siblings(
+    tmp_path: Path,
+):
+    repo, snap1 = _build_minimal_snapshot(tmp_path)
+    out_dir = tmp_path / "owned_out"
+    OKFSerializer().serialize(snap1, out_dir)
+
+    # Place non-Markdown files, hidden files, and custom subdirectories inside out_dir
+    (out_dir / "notes.txt").write_text("old notes", encoding="utf-8")
+    (out_dir / ".custom_hidden").write_text("hidden", encoding="utf-8")
+    (out_dir / "assets").mkdir()
+    (out_dir / "assets" / "logo.bin").write_bytes(b"\x01\x02\x03")
+
+    # Place unrelated sibling files, sibling directories, and another OKF export in parent
+    sibling_file = tmp_path / "unrelated_sibling.txt"
+    sibling_file.write_text("must stay", encoding="utf-8")
+    sibling_dir = tmp_path / "unrelated_dir"
+    sibling_dir.mkdir()
+    (sibling_dir / "keep.md").write_text("# Sibling\n", encoding="utf-8")
+    sibling_okf = tmp_path / "sibling_okf_out"
+    OKFSerializer().serialize(snap1, sibling_okf)
+    sibling_okf_before = _snapshot_tree_bytes(sibling_okf)
+
+    # Update repo and re-export to out_dir
+    (repo / "app" / "extra.py").write_text("X = 1\n", encoding="utf-8")
+    snap2 = KnowledgeGraphBuilder().build(repo)
+    res2 = OKFSerializer().serialize(snap2, out_dir)
+
+    assert res2.validation.is_valid
+    assert not (out_dir / "notes.txt").exists()
+    assert not (out_dir / ".custom_hidden").exists()
+    assert not (out_dir / "assets").exists()
+    assert validate_okf_directory(out_dir, snapshot=snap2).is_valid
+
+    # All siblings remain untouched
+    assert sibling_file.read_text(encoding="utf-8") == "must stay"
+    assert (sibling_dir / "keep.md").read_text(encoding="utf-8") == "# Sibling\n"
+    assert _snapshot_tree_bytes(sibling_okf) == sibling_okf_before
+
+
+def test_backup_swap_step_b_rollback_and_step_c_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    repo, snap1 = _build_minimal_snapshot(tmp_path)
+    out_dir = tmp_path / "swap_out"
+    OKFSerializer().serialize(snap1, out_dir)
+    before_tree = _snapshot_tree_bytes(out_dir)
+
+    (repo / "app" / "second.py").write_text("Y = 2\n", encoding="utf-8")
+    snap2 = KnowledgeGraphBuilder().build(repo)
+    canonical = _validate_and_resolve_output_dir(out_dir)
+    prefix = _artifact_prefix_for_target(canonical)
+
+    # 1. Staging validation failure leaves prior export intact and cleans staging
+    real_validate = okf_mod.validate_okf_directory
+
+    def _fail_staging_validate(path: Any, **kwargs: Any) -> Any:
+        if ".staging." in str(path):
+            raise OKFValidationError(["injected staging failure"])
+        return real_validate(path, **kwargs)
+
+    monkeypatch.setattr(okf_mod, "validate_okf_directory", _fail_staging_validate)
+    with pytest.raises(OKFValidationError, match="injected staging failure"):
+        OKFSerializer().serialize(snap2, out_dir)
+    monkeypatch.undo()
+    assert _snapshot_tree_bytes(out_dir) == before_tree
+    assert list(tmp_path.glob(f"{prefix}.staging.*")) == []
+
+    # 2. Step B os.replace(staging -> target) OSError triggers rollback of backup -> target
+    real_replace = os.replace
+
+    def _fail_step_b(src: Any, dst: Any) -> None:
+        if ".staging." in str(src) and Path(dst) == canonical:
+            raise OSError("injected step B failure")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", _fail_step_b)
+    with pytest.raises(OKFSerializationError, match="restored prior export"):
+        OKFSerializer().serialize(snap2, out_dir)
+    monkeypatch.undo()
+    assert _snapshot_tree_bytes(out_dir) == before_tree
+    assert list(tmp_path.glob(f"{prefix}.backup.*")) == []
+    assert list(tmp_path.glob(f"{prefix}.staging.*")) == []
+
+    # 3. Step B rollback failure preserves backup_dir intact
+    def _fail_step_b_and_rollback(src: Any, dst: Any) -> None:
+        if ".staging." in str(src) and Path(dst) == canonical:
+            raise OSError("injected step B failure")
+        if ".backup." in str(src) and Path(dst) == canonical:
+            raise OSError("injected rollback failure")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", _fail_step_b_and_rollback)
+    with pytest.raises(OKFSerializationError, match="failed rolling back backup"):
+        OKFSerializer().serialize(snap2, out_dir)
+    monkeypatch.undo()
+    preserved_backups = list(tmp_path.glob(f"{prefix}.backup.*"))
+    assert len(preserved_backups) == 1
+    assert _snapshot_tree_bytes(preserved_backups[0]) == before_tree
+
+    # Restore cleanly via Case A recovery on next export, while injecting Step C rmtree failure
+    real_rmtree = shutil.rmtree
+
+    def _fail_step_c_rmtree(path: Any, *args: Any, **kwargs: Any) -> None:
+        if ".backup." in str(path) and kwargs.get("ignore_errors") is not True:
+            # Allow recovery to remove invalid backups, fail only on new backup cleanup
+            if Path(path) != preserved_backups[0]:
+                raise OSError("injected step C rmtree failure")
+        real_rmtree(path, *args, **kwargs)
+
+    # First run recovers Case A and succeeds, then second run triggers Step C warning on existing dir
+    OKFSerializer().serialize(snap2, out_dir)
+    monkeypatch.setattr(shutil, "rmtree", _fail_step_c_rmtree)
+    res_warn = OKFSerializer().serialize(snap2, out_dir)
+    monkeypatch.undo()
+    assert res_warn.validation.is_valid
+    assert validate_okf_directory(out_dir, snapshot=snap2).is_valid
+    assert any("post-swap backup cleanup warning" in w for w in res_warn.warnings)
+    for b in list(tmp_path.glob(f"{prefix}.backup.*")):
+        real_rmtree(b)
+
+
+def test_recovery_happy_paths_and_sibling_isolation(tmp_path: Path):
+    repo, snap1 = _build_minimal_snapshot(tmp_path)
+    out_dir = tmp_path / "rec_out"
+    canonical = _validate_and_resolve_output_dir(out_dir)
+    prefix = _artifact_prefix_for_target(canonical)
+
+    # Seed an unrelated sibling target and its active staging/backup artifacts
+    sibling_dir = tmp_path / "sibling_out"
+    sibling_prefix = _artifact_prefix_for_target(_validate_and_resolve_output_dir(sibling_dir))
+    sibling_staging = tmp_path / f"{sibling_prefix}.staging.999.aaaa"
+    sibling_backup = tmp_path / f"{sibling_prefix}.backup.999.bbbb"
+    sibling_staging.mkdir()
+    (sibling_staging / "keep.txt").write_text("sibling-staging", encoding="utf-8")
+    sibling_backup.mkdir()
+    (sibling_backup / "keep.txt").write_text("sibling-backup", encoding="utf-8")
+
+    # Case A: missing out_dir, 1 valid backup + 1 invalid backup + stale staging + stale corrupt
+    valid_backup = tmp_path / f"{prefix}.backup.10.1111"
+    OKFSerializer().serialize(snap1, valid_backup)
+    invalid_backup = tmp_path / f"{prefix}.backup.11.2222"
+    invalid_backup.mkdir()
+    (invalid_backup / "junk.txt").write_text("bad", encoding="utf-8")
+    stale_staging = tmp_path / f"{prefix}.staging.12.3333"
+    stale_staging.mkdir()
+    stale_corrupt = tmp_path / f"{prefix}.corrupt.13.4444"
+    stale_corrupt.mkdir()
+
+    res_a = OKFSerializer().serialize(snap1, out_dir)
+    assert res_a.validation.is_valid
+    assert list(tmp_path.glob(f"{prefix}.staging.*")) == []
+    assert list(tmp_path.glob(f"{prefix}.backup.*")) == []
+    assert list(tmp_path.glob(f"{prefix}.corrupt.*")) == []
+
+    # Case B-valid: valid out_dir + obsolete backup + stale staging
+    obsolete_backup = tmp_path / f"{prefix}.backup.20.aaaa"
+    OKFSerializer().serialize(snap1, obsolete_backup)
+    (tmp_path / f"{prefix}.staging.21.bbbb").mkdir()
+    res_b_valid = OKFSerializer().serialize(snap1, out_dir)
+    assert res_b_valid.validation.is_valid
+    assert not obsolete_backup.exists()
+    assert list(tmp_path.glob(f"{prefix}.backup.*")) == []
+
+    # Case B-corrupt: corrupt out_dir + 1 valid backup + 1 invalid backup
+    (out_dir / "okf_manifest.json").unlink()
+    valid_backup_b = tmp_path / f"{prefix}.backup.30.cccc"
+    OKFSerializer().serialize(snap1, valid_backup_b)
+    invalid_backup_b = tmp_path / f"{prefix}.backup.31.dddd"
+    invalid_backup_b.mkdir()
+    res_b_corrupt = OKFSerializer().serialize(snap1, out_dir)
+    assert res_b_corrupt.validation.is_valid
+    assert list(tmp_path.glob(f"{prefix}.corrupt.*")) == []
+    assert list(tmp_path.glob(f"{prefix}.backup.*")) == []
+
+    # Case C & Case D: stale staging/corrupt dirs cleaned, sibling artifacts completely untouched
+    (tmp_path / f"{prefix}.staging.40.eeee").mkdir()
+    (tmp_path / f"{prefix}.corrupt.41.ffff").mkdir()
+    OKFSerializer().serialize(snap1, out_dir)
+    assert list(tmp_path.glob(f"{prefix}.staging.*")) == []
+    assert list(tmp_path.glob(f"{prefix}.corrupt.*")) == []
+
+    shutil.rmtree(out_dir)
+    (tmp_path / f"{prefix}.staging.50.1111").mkdir()
+    (tmp_path / f"{prefix}.corrupt.51.2222").mkdir()
+    OKFSerializer().serialize(snap1, out_dir)
+    assert list(tmp_path.glob(f"{prefix}.staging.*")) == []
+    assert list(tmp_path.glob(f"{prefix}.corrupt.*")) == []
+
+    # Ambiguous backups (>1 valid or 0 valid) must fail without deleting any backup
+    b1 = tmp_path / f"{prefix}.backup.60.1111"
+    b2 = tmp_path / f"{prefix}.backup.61.2222"
+    OKFSerializer().serialize(snap1, b1)
+    OKFSerializer().serialize(snap1, b2)
+    (out_dir / "okf_manifest.json").unlink()
+    with pytest.raises(OKFSerializationError, match="expected 1 valid backup, found 2"):
+        OKFSerializer().serialize(snap1, out_dir)
+    assert b1.is_dir() and b2.is_dir() and out_dir.is_dir()
+
+    shutil.rmtree(b1)
+    shutil.rmtree(b2)
+    bad_b = tmp_path / f"{prefix}.backup.62.3333"
+    bad_b.mkdir()
+    with pytest.raises(OKFSerializationError, match="expected 1 valid backup, found 0"):
+        OKFSerializer().serialize(snap1, out_dir)
+    assert bad_b.is_dir() and out_dir.is_dir()
+
+    assert (sibling_staging / "keep.txt").read_text(encoding="utf-8") == "sibling-staging"
+    assert (sibling_backup / "keep.txt").read_text(encoding="utf-8") == "sibling-backup"
+
+
+def test_recovery_rejects_non_directory_artifacts(tmp_path: Path):
+    _, snapshot = _build_minimal_snapshot(tmp_path)
+    out_dir = tmp_path / "artifact_type_out"
+    OKFSerializer().serialize(snapshot, out_dir)
+    before_tree = _snapshot_tree_bytes(out_dir)
+    canonical = _validate_and_resolve_output_dir(out_dir)
+    prefix = _artifact_prefix_for_target(canonical)
+
+    # 1. Regular-file artifacts (.staging.*, .backup.*, .corrupt.*)
+    for suffix in ("staging.1.aaaa", "backup.2.bbbb", "corrupt.3.cccc"):
+        art = tmp_path / f"{prefix}.{suffix}"
+        art.write_text("not-a-dir", encoding="utf-8")
+        with pytest.raises(OKFSerializationError, match="non-directory OKF recovery artifact"):
+            OKFSerializer().serialize(snapshot, out_dir)
+        assert art.is_file()
+        assert art.read_text(encoding="utf-8") == "not-a-dir"
+        assert _snapshot_tree_bytes(out_dir) == before_tree
+        art.unlink()
+
+    # 2. FIFO (named pipe) artifact
+    fifo_art = tmp_path / f"{prefix}.staging.4.dddd"
+    os.mkfifo(fifo_art)
+    with pytest.raises(OKFSerializationError, match="non-directory OKF recovery artifact"):
+        OKFSerializer().serialize(snapshot, out_dir)
+    assert stat.S_ISFIFO(os.lstat(fifo_art).st_mode)
+    assert _snapshot_tree_bytes(out_dir) == before_tree
+    fifo_art.unlink()
+
+    # 3. Symlinked staging, backup, and corrupt artifacts (valid and broken)
+    target_keep = tmp_path / "symlink_target_keep"
+    target_keep.mkdir()
+    (target_keep / "important.txt").write_text("safe", encoding="utf-8")
+
+    for suffix, target in (
+        ("staging.5.eeee", target_keep),
+        ("backup.6.ffff", target_keep),
+        ("corrupt.7.0000", tmp_path / "missing_sym_target"),
+    ):
+        sym_art = tmp_path / f"{prefix}.{suffix}"
+        sym_art.symlink_to(target)
+        with pytest.raises(OKFSerializationError, match="non-directory OKF recovery artifact"):
+            OKFSerializer().serialize(snapshot, out_dir)
+        assert sym_art.is_symlink()
+        assert (target_keep / "important.txt").read_text(encoding="utf-8") == "safe"
+        assert _snapshot_tree_bytes(out_dir) == before_tree
+        sym_art.unlink()
+
+
+def test_recovery_failure_preservation_and_case_b_rollback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    _, snapshot = _build_minimal_snapshot(tmp_path)
+    out_dir = tmp_path / "rec_fail_out"
+    canonical = _validate_and_resolve_output_dir(out_dir)
+    prefix = _artifact_prefix_for_target(canonical)
+
+    # 1. Case A backup restoration failure preserves valid_backup
+    backup_a = tmp_path / f"{prefix}.backup.1.aaaa"
+    OKFSerializer().serialize(snapshot, backup_a)
+    backup_a_bytes = _snapshot_tree_bytes(backup_a)
+
+    real_replace = os.replace
+
+    def _fail_restore(src: Any, dst: Any) -> None:
+        if Path(src) == backup_a and Path(dst) == canonical:
+            raise OSError("injected Case A restore failure")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", _fail_restore)
+    with pytest.raises(OKFSerializationError, match="Failed restoring OKF backup"):
+        OKFSerializer().serialize(snapshot, out_dir)
+    monkeypatch.undo()
+    assert backup_a.is_dir()
+    assert _snapshot_tree_bytes(backup_a) == backup_a_bytes
+    assert not out_dir.exists()
+    shutil.rmtree(backup_a)
+
+    # 2. Case B restoration failure after corrupt quarantine preserves BOTH backup and quarantine
+    OKFSerializer().serialize(snapshot, out_dir)
+    (out_dir / "okf_manifest.json").unlink()
+    (out_dir / "corrupt_marker.txt").write_text("corrupt-data", encoding="utf-8")
+    backup_b = tmp_path / f"{prefix}.backup.2.bbbb"
+    OKFSerializer().serialize(snapshot, backup_b)
+    backup_b_bytes = _snapshot_tree_bytes(backup_b)
+
+    def _fail_case_b_restore(src: Any, dst: Any) -> None:
+        if Path(src) == backup_b and Path(dst) == canonical:
+            raise OSError("injected Case B restore failure")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", _fail_case_b_restore)
+    with pytest.raises(OKFSerializationError, match="corrupt target preserved"):
+        OKFSerializer().serialize(snapshot, out_dir)
+    monkeypatch.undo()
+
+    assert backup_b.is_dir() and _snapshot_tree_bytes(backup_b) == backup_b_bytes
+    quarantines = list(tmp_path.glob(f"{prefix}.corrupt.*"))
+    assert len(quarantines) == 1
+    assert (quarantines[0] / "corrupt_marker.txt").read_text(encoding="utf-8") == "corrupt-data"
+    assert not out_dir.exists()
+
+    # 3. Case B post-restoration validation failure with SUCCESSFUL rollback
+    #    Re-create corrupt out_dir (reuse backup_b) and clean prior quarantine first
+    shutil.rmtree(quarantines[0])
+    out_dir.mkdir()
+    (out_dir / "corrupt_marker2.txt").write_text("corrupt-2", encoding="utf-8")
+
+    real_validate = okf_mod.validate_okf_directory
+
+    def _fail_post_restore_validate(path: Any, **kwargs: Any) -> Any:
+        # Fail only when verifying canonical_target during restore (not backup classification)
+        if Path(path) == canonical and kwargs.get("raise_on_error") is True:
+            raise OKFValidationError(["injected post-restore validation failure"])
+        return real_validate(path, **kwargs)
+
+    monkeypatch.setattr(okf_mod, "validate_okf_directory", _fail_post_restore_validate)
+    with pytest.raises(OKFSerializationError, match="rolled back backup"):
+        OKFSerializer().serialize(snapshot, out_dir)
+    monkeypatch.undo()
+
+    # Valid backup is restored to its original recovery path; quarantine is preserved; out_dir is absent
+    assert backup_b.is_dir() and _snapshot_tree_bytes(backup_b) == backup_b_bytes
+    quarantines_rb = list(tmp_path.glob(f"{prefix}.corrupt.*"))
+    assert len(quarantines_rb) == 1
+    assert (quarantines_rb[0] / "corrupt_marker2.txt").read_text(encoding="utf-8") == "corrupt-2"
+    assert not out_dir.exists()
+
+    # 4. Case B post-restoration validation failure when rollback ALSO fails
+    shutil.rmtree(quarantines_rb[0])
+    out_dir.mkdir()
+    (out_dir / "corrupt_marker3.txt").write_text("corrupt-3", encoding="utf-8")
+
+    def _fail_rollback_replace(src: Any, dst: Any) -> None:
+        if Path(src) == canonical and Path(dst) == backup_b:
+            raise OSError("injected rollback failure")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(okf_mod, "validate_okf_directory", _fail_post_restore_validate)
+    monkeypatch.setattr(os, "replace", _fail_rollback_replace)
+    with pytest.raises(OKFSerializationError) as exc_info:
+        OKFSerializer().serialize(snapshot, out_dir)
+    monkeypatch.undo()
+
+    msg = str(exc_info.value)
+    assert str(canonical) in msg and str(backup_b) in msg
+    quarantines_rb_fail = list(tmp_path.glob(f"{prefix}.corrupt.*"))
+    assert len(quarantines_rb_fail) == 1
+    assert (quarantines_rb_fail[0] / "corrupt_marker3.txt").read_text(encoding="utf-8") == "corrupt-3"
+    assert out_dir.is_dir() and _snapshot_tree_bytes(out_dir) == backup_b_bytes
+
+
+def test_recovery_cleanup_failure_ordering(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    _, snapshot = _build_minimal_snapshot(tmp_path)
+    out_dir = tmp_path / "rec_cleanup_out"
+    canonical = _validate_and_resolve_output_dir(out_dir)
+    prefix = _artifact_prefix_for_target(canonical)
+
+    real_rmtree = shutil.rmtree
+
+    # 1. Case B-valid cleanup failure before mutation preserves valid out_dir & obsolete backup
+    OKFSerializer().serialize(snapshot, out_dir)
+    valid_bytes = _snapshot_tree_bytes(out_dir)
+    obs_backup = tmp_path / f"{prefix}.backup.1.aaaa"
+    OKFSerializer().serialize(snapshot, obs_backup)
+
+    def _fail_backup_rm(path: Any, *args: Any, **kwargs: Any) -> None:
+        if Path(path) == obs_backup:
+            raise OSError("injected obsolete backup cleanup failure")
+        real_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(shutil, "rmtree", _fail_backup_rm)
+    with pytest.raises(OKFSerializationError, match="Failed cleaning OKF recovery obsolete backup"):
+        OKFSerializer().serialize(snapshot, out_dir)
+    monkeypatch.undo()
+    assert _snapshot_tree_bytes(out_dir) == valid_bytes
+    assert obs_backup.is_dir()
+    real_rmtree(obs_backup)
+
+    # 2. Case B-corrupt stale staging cleanup failure before mutation preserves BOTH valid_backup and out_dir
+    (out_dir / "okf_manifest.json").unlink()
+    valid_b = tmp_path / f"{prefix}.backup.2.bbbb"
+    OKFSerializer().serialize(snapshot, valid_b)
+    valid_b_bytes = _snapshot_tree_bytes(valid_b)
+    stale_s = tmp_path / f"{prefix}.staging.2.cccc"
+    stale_s.mkdir()
+
+    def _fail_staging_rm(path: Any, *args: Any, **kwargs: Any) -> None:
+        if Path(path) == stale_s:
+            raise OSError("injected stale staging cleanup failure")
+        real_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(shutil, "rmtree", _fail_staging_rm)
+    with pytest.raises(OKFSerializationError, match="Failed cleaning OKF recovery staging"):
+        OKFSerializer().serialize(snapshot, out_dir)
+    monkeypatch.undo()
+    assert valid_b.is_dir() and _snapshot_tree_bytes(valid_b) == valid_b_bytes
+    assert out_dir.is_dir()
+
+    # 3. Case A post-restore invalid_backup cleanup failure leaves restored out_dir valid
+    real_rmtree(stale_s)
+    real_rmtree(out_dir)
+    inv_b = tmp_path / f"{prefix}.backup.3.dddd"
+    inv_b.mkdir()
+
+    def _fail_invalid_backup_rm(path: Any, *args: Any, **kwargs: Any) -> None:
+        if Path(path) == inv_b:
+            raise OSError("injected invalid backup cleanup failure")
+        real_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(shutil, "rmtree", _fail_invalid_backup_rm)
+    with pytest.raises(OKFSerializationError, match="Failed cleaning OKF recovery invalid backup"):
+        OKFSerializer().serialize(snapshot, out_dir)
+    monkeypatch.undo()
+    assert validate_okf_directory(out_dir, snapshot=snapshot).is_valid
+    assert _snapshot_tree_bytes(out_dir) == valid_b_bytes
+    real_rmtree(inv_b)
+
+
+def test_export_lock_contention_and_lockfile_safety(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    _, snapshot = _build_minimal_snapshot(tmp_path)
+    out_dir = tmp_path / "lock_safety_out"
+    canonical = _validate_and_resolve_output_dir(out_dir)
+    prefix = _artifact_prefix_for_target(canonical)
+    lock_path = canonical.parent / f"{prefix}.lock"
+
+    # 1. Cross-process lock contention (flock held by another open fd)
+    lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    try:
+        with pytest.raises(OKFSerializationError, match="Timed out acquiring cross-process OKF lock"):
+            OKFSerializer().serialize(snapshot, out_dir, lock_timeout_seconds=0.05)
+    finally:
+        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        os.close(lock_fd)
+    lock_path.unlink()
+
+    # In-process lock must be released after cross-process timeout
+    assert OKFSerializer().serialize(snapshot, out_dir, lock_timeout_seconds=0.0).validation.is_valid
+    lock_path.unlink()
+
+    # 2. Lockfile as valid symlink and broken symlink must fail closed without following
+    sym_target = tmp_path / "lock_target.txt"
+    sym_target.write_text("untouched", encoding="utf-8")
+    lock_path.symlink_to(sym_target)
+    with pytest.raises(OKFSerializationError, match="cannot be a symlink"):
+        OKFSerializer().serialize(snapshot, out_dir, lock_timeout_seconds=0.0)
+    assert lock_path.is_symlink()
+    assert sym_target.read_text(encoding="utf-8") == "untouched"
+    lock_path.unlink()
+
+    lock_path.symlink_to(tmp_path / "missing_lock_target")
+    with pytest.raises(OKFSerializationError, match="cannot be a symlink"):
+        OKFSerializer().serialize(snapshot, out_dir, lock_timeout_seconds=0.0)
+    assert lock_path.is_symlink()
+    lock_path.unlink()
+
+    # Verify in-process lock was released after symlink rejection
+    assert OKFSerializer().serialize(snapshot, out_dir, lock_timeout_seconds=0.0).validation.is_valid
+    lock_path.unlink()
+
+    # 3. Missing O_NOFOLLOW fails closed instead of silently disabling symlink protection
+    monkeypatch.delattr(os, "O_NOFOLLOW", raising=False)
+    with pytest.raises(OKFSerializationError, match="O_NOFOLLOW"):
+        OKFSerializer().serialize(snapshot, out_dir, lock_timeout_seconds=0.0)
+    monkeypatch.undo()
+
+    # 4. Pre-existing FIFO at lockfile path & TOCTOU FIFO/non-regular fstat check using O_NONBLOCK
+    os.mkfifo(lock_path)
+    with pytest.raises(OKFSerializationError, match="not a regular file"):
+        OKFSerializer().serialize(snapshot, out_dir, lock_timeout_seconds=0.0)
+    lock_path.unlink()
+
+    # Simulate TOCTOU: os.open receives O_NONBLOCK and opens a FIFO created right before os.open
+    real_open = os.open
+    opened_flags: List[int] = []
+
+    def _toctou_fifo_open(path: Any, flags: int, mode: int = 0o777, **kwargs: Any) -> int:
+        if not kwargs and Path(path) == lock_path:
+            opened_flags.append(flags)
+            assert (flags & os.O_NONBLOCK) != 0
+            assert (flags & os.O_NOFOLLOW) != 0
+            if not Path(path).exists():
+                os.mkfifo(path)
+            # Open read-write non-blocking on FIFO so open does not block even with no reader
+            return real_open(path, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, mode)
+        return real_open(path, flags, mode, **kwargs)
+
+    monkeypatch.setattr(os, "open", _toctou_fifo_open)
+    with pytest.raises(OKFSerializationError, match="not a regular file"):
+        OKFSerializer().serialize(snapshot, out_dir, lock_timeout_seconds=0.0)
+    monkeypatch.undo()
+    assert len(opened_flags) == 1
+    lock_path.unlink()
+    # Subsequent export proves in-process lock was released
+    assert OKFSerializer().serialize(snapshot, out_dir, lock_timeout_seconds=0.0).validation.is_valid
+
+
+def test_lock_cleanup_semantics_and_exception_preservation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    _, snapshot = _build_minimal_snapshot(tmp_path)
+    out_dir = tmp_path / "lock_cleanup_out"
+    canonical = _validate_and_resolve_output_dir(out_dir)
+    prefix = _artifact_prefix_for_target(canonical)
+    lock_path = canonical.parent / f"{prefix}.lock"
+
+    real_flock = fcntl.flock
+    real_close = os.close
+    real_open = os.open
+
+    def _track_lock_fd_open(path: Any, flags: int, mode: int = 0o777, **kwargs: Any) -> int:
+        fd = real_open(path, flags, mode, **kwargs)
+        if not kwargs and Path(path) == lock_path:
+            tracked_fds.append(fd)
+        return fd
+
+    # 1. flock(LOCK_UN) fails after successful export -> os.close & in_proc_lock.release run; warning returned
+    tracked_fds: List[int] = []
+    closed_fds: List[int] = []
+
+    def _fail_unlock(fd: int, op: int) -> None:
+        if fd in tracked_fds and op == fcntl.LOCK_UN:
+            raise OSError("injected flock unlock error")
+        real_flock(fd, op)
+
+    def _spy_close(fd: int) -> None:
+        if fd in tracked_fds:
+            closed_fds.append(fd)
+        real_close(fd)
+
+    monkeypatch.setattr(os, "open", _track_lock_fd_open)
+    monkeypatch.setattr(fcntl, "flock", _fail_unlock)
+    monkeypatch.setattr(os, "close", _spy_close)
+    res_unlock_fail = OKFSerializer().serialize(snapshot, out_dir, lock_timeout_seconds=0.0)
+    monkeypatch.undo()
+    assert res_unlock_fail.validation.is_valid
+    assert validate_okf_directory(out_dir, snapshot=snapshot).is_valid
+    assert tracked_fds == closed_fds
+    assert any("flock(LOCK_UN)" in w for w in res_unlock_fail.warnings)
+
+    # 2. os.close fails after successful export -> warning returned, in_proc_lock released
+    tracked_fds.clear()
+
+    def _fail_close(fd: int) -> None:
+        if fd in tracked_fds:
+            raise OSError("injected os.close error")
+        real_close(fd)
+
+    monkeypatch.setattr(os, "open", _track_lock_fd_open)
+    monkeypatch.setattr(os, "close", _fail_close)
+    try:
+        res_close_fail = OKFSerializer().serialize(snapshot, out_dir, lock_timeout_seconds=0.0)
+    finally:
+        monkeypatch.undo()
+        for fd in tracked_fds:
+            try:
+                real_close(fd)
+            except OSError:
+                pass
+    assert res_close_fail.validation.is_valid
+    assert any("os.close" in w for w in res_close_fail.warnings)
+
+    # 3. Both flock(LOCK_UN) and os.close fail -> both warnings collected, export still succeeds
+    tracked_fds.clear()
+    monkeypatch.setattr(os, "open", _track_lock_fd_open)
+    monkeypatch.setattr(fcntl, "flock", _fail_unlock)
+    monkeypatch.setattr(os, "close", _fail_close)
+    try:
+        res_both_fail = OKFSerializer().serialize(snapshot, out_dir, lock_timeout_seconds=0.0)
+    finally:
+        monkeypatch.undo()
+        for fd in tracked_fds:
+            try:
+                real_close(fd)
+            except OSError:
+                pass
+    assert res_both_fail.validation.is_valid
+    assert any("flock(LOCK_UN)" in w for w in res_both_fail.warnings)
+    assert any("os.close" in w for w in res_both_fail.warnings)
+
+    # 4. Export exception already propagating while unlock AND close fail -> primary exception preserved
+    tracked_fds.clear()
+
+    def _raise_primary(*_args: Any, **_kwargs: Any) -> None:
+        raise RuntimeError("primary export failure")
+
+    monkeypatch.setattr(os, "open", _track_lock_fd_open)
+    monkeypatch.setattr(okf_mod, "_recover_and_prepare_output_dir", _raise_primary)
+    monkeypatch.setattr(fcntl, "flock", _fail_unlock)
+    monkeypatch.setattr(os, "close", _fail_close)
+    try:
+        with pytest.raises(RuntimeError, match="primary export failure"):
+            OKFSerializer().serialize(snapshot, out_dir, lock_timeout_seconds=0.0)
+    finally:
+        monkeypatch.undo()
+        for fd in tracked_fds:
+            try:
+                real_close(fd)
+            except OSError:
+                pass
+
+    # 5. Cross-process flock fails after in_proc_lock & os.open succeed -> fd closed, in_proc_lock released
+    tracked_fds.clear()
+    closed_fds.clear()
+
+    def _fail_lock_ex(fd: int, op: int) -> None:
+        if fd in tracked_fds and (op & fcntl.LOCK_EX):
+            raise OSError("injected flock LOCK_EX error")
+        real_flock(fd, op)
+
+    monkeypatch.setattr(os, "open", _track_lock_fd_open)
+    monkeypatch.setattr(fcntl, "flock", _fail_lock_ex)
+    monkeypatch.setattr(os, "close", _spy_close)
+    with pytest.raises(OKFSerializationError, match="Failed acquiring cross-process OKF lock"):
+        OKFSerializer().serialize(snapshot, out_dir, lock_timeout_seconds=0.0)
+    monkeypatch.undo()
+    assert tracked_fds == closed_fds
+
+    # Immediate follow-up export proves in_proc_lock was released
+    assert OKFSerializer().serialize(snapshot, out_dir, lock_timeout_seconds=0.0).validation.is_valid
+
+
+def test_restore_and_verify_backup_rolls_back_on_arbitrary_exception_and_propagates_base_exception(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    _, snapshot = _build_minimal_snapshot(tmp_path)
+    out_dir = tmp_path / "rec_runtime_err_out"
+    canonical = _validate_and_resolve_output_dir(out_dir)
+    prefix = _artifact_prefix_for_target(canonical)
+
+    # Prepare Case B: corrupt out_dir + 1 valid backup
+    out_dir.mkdir()
+    (out_dir / "corrupt_marker.txt").write_text("corrupt-runtime-case", encoding="utf-8")
+    valid_backup = tmp_path / f"{prefix}.backup.1.abcd"
+    OKFSerializer().serialize(snapshot, valid_backup)
+    backup_bytes = _snapshot_tree_bytes(valid_backup)
+
+    real_validate = okf_mod.validate_okf_directory
+
+    def _raise_runtime_on_post_restore(path: Any, **kwargs: Any) -> Any:
+        if Path(path) == canonical and kwargs.get("raise_on_error") is True:
+            raise RuntimeError("injected unexpected post-restore error")
+        return real_validate(path, **kwargs)
+
+    monkeypatch.setattr(okf_mod, "validate_okf_directory", _raise_runtime_on_post_restore)
+    with pytest.raises(OKFSerializationError) as exc_info:
+        OKFSerializer().serialize(snapshot, out_dir, lock_timeout_seconds=0.0)
+    monkeypatch.undo()
+
+    # Valid backup is restored to its original path, quarantine is preserved, canonical_target is absent
+    assert valid_backup.is_dir()
+    assert _snapshot_tree_bytes(valid_backup) == backup_bytes
+    quarantines = list(tmp_path.glob(f"{prefix}.corrupt.*"))
+    assert len(quarantines) == 1
+    assert (quarantines[0] / "corrupt_marker.txt").read_text(encoding="utf-8") == "corrupt-runtime-case"
+    assert not out_dir.exists()
+
+    # OKFSerializationError preserves original RuntimeError in __cause__ and message
+    assert isinstance(exc_info.value.__cause__, RuntimeError)
+    assert "injected unexpected post-restore error" in str(exc_info.value.__cause__)
+    assert "injected unexpected post-restore error" in str(exc_info.value)
+
+    # BaseException (KeyboardInterrupt) must not be caught or wrapped
+    shutil.rmtree(quarantines[0])
+    out_dir.mkdir()
+    (out_dir / "corrupt_marker_kb.txt").write_text("corrupt-kb", encoding="utf-8")
+
+    def _raise_keyboard_interrupt_on_post_restore(path: Any, **kwargs: Any) -> Any:
+        if Path(path) == canonical and kwargs.get("raise_on_error") is True:
+            raise KeyboardInterrupt("injected keyboard interrupt")
+        return real_validate(path, **kwargs)
+
+    monkeypatch.setattr(okf_mod, "validate_okf_directory", _raise_keyboard_interrupt_on_post_restore)
+    with pytest.raises(KeyboardInterrupt, match="injected keyboard interrupt"):
+        OKFSerializer().serialize(snapshot, out_dir, lock_timeout_seconds=0.0)
+    monkeypatch.undo()
+    assert out_dir.is_dir() and _snapshot_tree_bytes(out_dir) == backup_bytes
+    assert not valid_backup.exists()

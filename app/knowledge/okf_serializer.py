@@ -1,17 +1,26 @@
-"""Core OKF (Open Knowledge Format) Markdown + YAML serializer and validator (M2D.2)."""
+"""Core OKF (Open Knowledge Format) Markdown + YAML serializer and validator (M2D.2 / M2D.3)."""
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
+import math
+import os
 import posixpath
 import re
+import shutil
+import stat
+import threading
+import time
 from collections import defaultdict
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import (
     Any,
     Dict,
+    Iterator,
     List,
     Literal,
     Mapping,
@@ -21,6 +30,7 @@ from typing import (
     Tuple,
     Union,
 )
+from uuid import uuid4
 
 import yaml
 
@@ -175,6 +185,482 @@ class OKFExportResult:
     rendered_files: Mapping[str, bytes]
     manifest: Mapping[str, Any]
     validation: OKFValidationReport
+    warnings: Tuple[str, ...] = ()
+
+
+_EXPORT_LOCKS_GUARD = threading.Lock()
+_EXPORT_LOCKS_BY_TARGET: Dict[str, threading.Lock] = {}
+
+
+def _validate_lock_timeout(lock_timeout_seconds: float) -> float:
+    """Validate lock_timeout_seconds, raising ValueError on invalid or overflowing inputs."""
+    if isinstance(lock_timeout_seconds, bool) or not isinstance(
+        lock_timeout_seconds, (int, float)
+    ):
+        raise ValueError(
+            f"lock_timeout_seconds must be a finite non-negative number, got {lock_timeout_seconds!r}"
+        )
+    try:
+        timeout_value = float(lock_timeout_seconds)
+    except (OverflowError, TypeError, ValueError) as exc:
+        raise ValueError(
+            f"lock_timeout_seconds must be a finite non-negative number, got {lock_timeout_seconds!r}"
+        ) from exc
+    if not math.isfinite(timeout_value) or timeout_value < 0.0:
+        raise ValueError(
+            f"lock_timeout_seconds must be a finite non-negative number, got {lock_timeout_seconds!r}"
+        )
+    return timeout_value
+
+
+def _validate_and_resolve_output_dir(output_dir: Union[str, Path]) -> Path:
+    """Validate output_dir safety (no root, symlinks, or non-dirs) and return canonical path."""
+    if isinstance(output_dir, str) and not output_dir:
+        raise OKFSerializationError("OKF output_dir must be a non-empty path")
+
+    raw_str = os.fspath(Path(output_dir))
+    if not raw_str:
+        raise OKFSerializationError("OKF output_dir must be a non-empty path")
+
+    abs_target = Path(os.path.abspath(raw_str))
+    if (
+        abs_target == Path(abs_target.anchor)
+        or abs_target.parent == abs_target
+        or not abs_target.name
+    ):
+        raise OKFSerializationError(
+            f"OKF output_dir cannot be a filesystem root: '{output_dir}'"
+        )
+
+    if abs_target.is_symlink():
+        raise OKFSerializationError(
+            f"OKF output_dir cannot be a symlink: '{output_dir}'"
+        )
+    try:
+        st_abs = os.lstat(abs_target)
+    except FileNotFoundError:
+        st_abs = None
+    except OSError as exc:
+        raise OKFSerializationError(
+            f"Failed inspecting OKF output_dir '{output_dir}': {exc}"
+        ) from exc
+    if st_abs is not None and stat.S_ISLNK(st_abs.st_mode):
+        raise OKFSerializationError(
+            f"OKF output_dir cannot be a symlink: '{output_dir}'"
+        )
+
+    try:
+        canonical_parent = abs_target.parent.resolve(strict=False)
+    except OSError as exc:
+        raise OKFSerializationError(
+            f"Failed resolving parent directory for OKF output_dir '{output_dir}': {exc}"
+        ) from exc
+
+    if canonical_parent.exists() and not canonical_parent.is_dir():
+        raise OKFSerializationError(
+            f"OKF output_dir parent exists and is not a directory: '{canonical_parent}'"
+        )
+
+    canonical_target = canonical_parent / abs_target.name
+    if (
+        canonical_target == Path(canonical_target.anchor)
+        or canonical_target.parent == canonical_target
+        or not canonical_target.name
+    ):
+        raise OKFSerializationError(
+            f"OKF output_dir resolves to filesystem root: '{canonical_target}'"
+        )
+    if canonical_target.is_symlink():
+        raise OKFSerializationError(
+            f"OKF output_dir cannot be a symlink: '{canonical_target}'"
+        )
+
+    try:
+        st_target = os.lstat(canonical_target)
+    except FileNotFoundError:
+        return canonical_target
+    except OSError as exc:
+        raise OKFSerializationError(
+            f"Failed inspecting canonical OKF output_dir '{canonical_target}': {exc}"
+        ) from exc
+
+    if stat.S_ISLNK(st_target.st_mode):
+        raise OKFSerializationError(
+            f"OKF output_dir cannot be a symlink: '{canonical_target}'"
+        )
+    if not stat.S_ISDIR(st_target.st_mode):
+        raise OKFSerializationError(
+            f"OKF output_dir exists and is not a directory: '{canonical_target}'"
+        )
+    return canonical_target
+
+
+def _artifact_prefix_for_target(canonical_target: Path) -> str:
+    """Build the target-scoped artifact prefix from the canonical output_dir path."""
+    target_tag = _sha256_bytes(str(canonical_target).encode("utf-8"))
+    slug = _sanitize_slug(canonical_target.name, max_len=32)
+    return f".okf_{slug}__{target_tag}"
+
+
+def _get_in_process_export_lock(canonical_target: Path) -> threading.Lock:
+    key = str(canonical_target)
+    with _EXPORT_LOCKS_GUARD:
+        lock = _EXPORT_LOCKS_BY_TARGET.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _EXPORT_LOCKS_BY_TARGET[key] = lock
+        return lock
+
+
+def _acquire_in_process_lock(
+    in_proc_lock: threading.Lock,
+    *,
+    timeout_value: float,
+    deadline: float,
+    canonical_target: Path,
+) -> None:
+    """Acquire the per-target threading.Lock using slices bounded by threading.TIMEOUT_MAX."""
+    if timeout_value == 0.0:
+        if not in_proc_lock.acquire(blocking=False):
+            raise OKFSerializationError(
+                f"Timed out acquiring in-process OKF export lock for '{canonical_target}'"
+            )
+        return
+
+    try:
+        timeout_max = float(threading.TIMEOUT_MAX)
+    except (OverflowError, TypeError, ValueError) as exc:
+        raise OKFSerializationError(
+            f"Invalid platform threading.TIMEOUT_MAX while acquiring OKF lock for '{canonical_target}'"
+        ) from exc
+    if not math.isfinite(timeout_max) or timeout_max <= 0.0:
+        raise OKFSerializationError(
+            f"Invalid platform threading.TIMEOUT_MAX ({timeout_max!r}) while acquiring OKF lock for '{canonical_target}'"
+        )
+
+    half_max = timeout_max * 0.5
+    max_slice = half_max if half_max > 0.0 else timeout_max
+
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            if in_proc_lock.acquire(blocking=False):
+                return
+            raise OKFSerializationError(
+                f"Timed out acquiring in-process OKF export lock for '{canonical_target}'"
+            )
+        slice_timeout = min(remaining, max_slice)
+        if in_proc_lock.acquire(blocking=True, timeout=slice_timeout):
+            return
+
+
+@contextmanager
+def _acquire_export_lock(
+    canonical_target: Path,
+    artifact_prefix: str,
+    *,
+    lock_timeout_seconds: float = 5.0,
+    warnings: Optional[List[str]] = None,
+) -> Iterator[None]:
+    """Acquire the two-level single-writer OKF export lock (in-process + advisory flock)."""
+    timeout_value = _validate_lock_timeout(lock_timeout_seconds)
+    deadline = time.monotonic() + timeout_value
+
+    o_nofollow = getattr(os, "O_NOFOLLOW", None)
+    o_nonblock = getattr(os, "O_NONBLOCK", None)
+    if o_nofollow is None or o_nonblock is None:
+        raise OKFSerializationError(
+            "Cannot safely open OKF lockfile without os.O_NOFOLLOW and os.O_NONBLOCK support"
+        )
+
+    in_proc_lock = _get_in_process_export_lock(canonical_target)
+    _acquire_in_process_lock(
+        in_proc_lock,
+        timeout_value=timeout_value,
+        deadline=deadline,
+        canonical_target=canonical_target,
+    )
+
+    lock_path = canonical_target.parent / f"{artifact_prefix}.lock"
+    fd: Optional[int] = None
+    flock_acquired = False
+    primary_exc: Optional[BaseException] = None
+    cleanup_errors: List[Tuple[str, OSError]] = []
+
+    try:
+        try:
+            try:
+                canonical_target.parent.mkdir(parents=True, exist_ok=True)
+                if lock_path.is_symlink():
+                    raise OKFSerializationError(
+                        f"OKF lockfile path cannot be a symlink: '{lock_path}'"
+                    )
+                try:
+                    pre_st = os.lstat(lock_path)
+                except FileNotFoundError:
+                    pre_st = None
+                if pre_st is not None:
+                    if stat.S_ISLNK(pre_st.st_mode):
+                        raise OKFSerializationError(
+                            f"OKF lockfile path cannot be a symlink: '{lock_path}'"
+                        )
+                    if not stat.S_ISREG(pre_st.st_mode):
+                        raise OKFSerializationError(
+                            f"OKF lockfile path exists and is not a regular file: '{lock_path}'"
+                        )
+
+                fd = os.open(
+                    lock_path,
+                    os.O_CREAT | os.O_RDWR | o_nofollow | o_nonblock,
+                    0o600,
+                )
+                fd_st = os.fstat(fd)
+                if not stat.S_ISREG(fd_st.st_mode):
+                    raise OKFSerializationError(
+                        f"Opened OKF lockfile is not a regular file: '{lock_path}'"
+                    )
+
+                while True:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        flock_acquired = True
+                        break
+                    except BlockingIOError as lock_err:
+                        remaining = deadline - time.monotonic()
+                        if timeout_value == 0.0 or remaining <= 0.0:
+                            raise OKFSerializationError(
+                                f"Timed out acquiring cross-process OKF lock for '{canonical_target}'"
+                            ) from lock_err
+                        time.sleep(min(0.05, remaining))
+            except OKFSerializationError:
+                raise
+            except OSError as os_err:
+                raise OKFSerializationError(
+                    f"Failed acquiring cross-process OKF lock for '{canonical_target}': {os_err}"
+                ) from os_err
+
+            yield
+        except BaseException as exc:
+            primary_exc = exc
+            raise
+        finally:
+            if flock_acquired and fd is not None:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError as unlock_err:
+                    cleanup_errors.append(("flock(LOCK_UN)", unlock_err))
+            if fd is not None:
+                # If os.close(fd) fails, the descriptor may remain open/leaked in this
+                # process; if flock(LOCK_UN) also failed, the advisory lock can remain
+                # held until the underlying open file description closes or the process exits.
+                try:
+                    os.close(fd)
+                except OSError as close_err:
+                    cleanup_errors.append(("os.close", close_err))
+    finally:
+        in_proc_lock.release()
+
+    if primary_exc is None and cleanup_errors and warnings is not None:
+        for step_name, err in cleanup_errors:
+            warnings.append(
+                f"OKF lock cleanup warning ({step_name}) for '{lock_path}': {err}"
+            )
+
+
+def _discover_recovery_artifacts(
+    parent: Path, artifact_prefix: str
+) -> Tuple[List[Path], List[Path], List[Path]]:
+    """Discover target-scoped recovery artifacts and verify every entry is a real directory."""
+    if not parent.exists():
+        return [], [], []
+    staging_dirs = sorted(parent.glob(f"{artifact_prefix}.staging.*"))
+    backup_dirs = sorted(parent.glob(f"{artifact_prefix}.backup.*"))
+    corrupt_dirs = sorted(parent.glob(f"{artifact_prefix}.corrupt.*"))
+
+    for candidate in (*staging_dirs, *backup_dirs, *corrupt_dirs):
+        try:
+            st = os.lstat(candidate)
+        except OSError as exc:
+            raise OKFSerializationError(
+                f"Failed inspecting OKF recovery artifact '{candidate}': {exc}"
+            ) from exc
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            raise OKFSerializationError(
+                f"Unexpected non-directory OKF recovery artifact '{candidate}' "
+                f"(mode={stat.S_IFMT(st.st_mode):#o})"
+            )
+
+    return staging_dirs, backup_dirs, corrupt_dirs
+
+
+def _is_valid_okf_dir(path: Path) -> bool:
+    try:
+        return validate_okf_directory(path, raise_on_error=False).is_valid
+    except OSError:
+        return False
+
+
+def _remove_recovery_dir(path: Path, *, kind: str) -> None:
+    try:
+        shutil.rmtree(path)
+    except OSError as exc:
+        raise OKFSerializationError(
+            f"Failed cleaning OKF recovery {kind} directory '{path}': {exc}"
+        ) from exc
+
+
+def _target_exists_as_dir(canonical_target: Path) -> bool:
+    try:
+        st = os.lstat(canonical_target)
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise OKFSerializationError(
+            f"Failed inspecting OKF output_dir '{canonical_target}': {exc}"
+        ) from exc
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        raise OKFSerializationError(
+            f"OKF output_dir is not a real directory: '{canonical_target}'"
+        )
+    return True
+
+
+def _restore_and_verify_backup(
+    valid_backup: Path,
+    canonical_target: Path,
+    *,
+    quarantine_dir: Optional[Path] = None,
+) -> None:
+    """Restore valid_backup to canonical_target and verify it, rolling back on failure."""
+    try:
+        os.replace(valid_backup, canonical_target)
+    except OSError as exc:
+        if quarantine_dir is not None:
+            raise OKFSerializationError(
+                f"Failed restoring OKF backup '{valid_backup}' to '{canonical_target}' "
+                f"(corrupt target preserved at '{quarantine_dir}'): {exc}"
+            ) from exc
+        raise OKFSerializationError(
+            f"Failed restoring OKF backup '{valid_backup}' to '{canonical_target}': {exc}"
+        ) from exc
+
+    try:
+        validate_okf_directory(canonical_target, raise_on_error=True)
+    except Exception as val_exc:
+        try:
+            os.replace(canonical_target, valid_backup)
+        except OSError as rb_exc:
+            if quarantine_dir is not None:
+                raise OKFSerializationError(
+                    f"Post-restoration validation failed for '{canonical_target}' and rollback to "
+                    f"'{valid_backup}' also failed (corrupt target preserved at '{quarantine_dir}'): "
+                    f"validation={val_exc}; rollback={rb_exc}"
+                ) from val_exc
+            raise OKFSerializationError(
+                f"Post-restoration validation failed for '{canonical_target}' and rollback to "
+                f"'{valid_backup}' also failed: validation={val_exc}; rollback={rb_exc}"
+            ) from val_exc
+
+        if quarantine_dir is not None:
+            raise OKFSerializationError(
+                f"Post-restoration validation failed for '{canonical_target}'; rolled back backup to "
+                f"'{valid_backup}' and preserved corrupt quarantine '{quarantine_dir}': {val_exc}"
+            ) from val_exc
+        raise OKFSerializationError(
+            f"Post-restoration validation failed for '{canonical_target}'; rolled back backup to "
+            f"'{valid_backup}': {val_exc}"
+        ) from val_exc
+
+
+def _recover_and_prepare_output_dir(canonical_target: Path, artifact_prefix: str) -> None:
+    """Run target-scoped pre-export crash recovery and artifact cleanup."""
+    staging_dirs, backup_dirs, corrupt_dirs = _discover_recovery_artifacts(
+        canonical_target.parent, artifact_prefix
+    )
+
+    valid_backups: List[Path] = []
+    invalid_backups: List[Path] = []
+    for bdir in backup_dirs:
+        if _is_valid_okf_dir(bdir):
+            valid_backups.append(bdir)
+        else:
+            invalid_backups.append(bdir)
+
+    target_present = _target_exists_as_dir(canonical_target)
+
+    if not backup_dirs:
+        # Case C (target present) & Case D (target missing): clean stale staging/corrupt dirs first.
+        for sdir in staging_dirs:
+            _remove_recovery_dir(sdir, kind="staging")
+        for cdir in corrupt_dirs:
+            _remove_recovery_dir(cdir, kind="corrupt")
+        return
+
+    if target_present:
+        if _is_valid_okf_dir(canonical_target):
+            # Case B-valid: canonical_target is valid; delete obsolete backups and stale artifacts before swap.
+            for bdir in backup_dirs:
+                _remove_recovery_dir(bdir, kind="obsolete backup")
+            for sdir in staging_dirs:
+                _remove_recovery_dir(sdir, kind="staging")
+            for cdir in corrupt_dirs:
+                _remove_recovery_dir(cdir, kind="corrupt")
+            return
+
+        # Case B-corrupt: require exactly 1 valid backup before touching anything.
+        if len(valid_backups) != 1:
+            raise OKFSerializationError(
+                f"Cannot recover corrupt OKF output_dir '{canonical_target}': expected 1 valid backup, "
+                f"found {len(valid_backups)} valid out of {len(backup_dirs)} backup(s): "
+                f"{[str(p) for p in backup_dirs]}"
+            )
+
+        valid_backup = valid_backups[0]
+        # Clean only stale staging dirs before mutating canonical_target; keep backups & corrupt dirs intact.
+        for sdir in staging_dirs:
+            _remove_recovery_dir(sdir, kind="staging")
+
+        quarantine_dir = (
+            canonical_target.parent
+            / f"{artifact_prefix}.corrupt.{os.getpid()}.{uuid4().hex[:8]}"
+        )
+        try:
+            os.replace(canonical_target, quarantine_dir)
+        except OSError as exc:
+            raise OKFSerializationError(
+                f"Failed quarantining corrupt OKF output_dir '{canonical_target}' to '{quarantine_dir}': {exc}"
+            ) from exc
+
+        _restore_and_verify_backup(
+            valid_backup, canonical_target, quarantine_dir=quarantine_dir
+        )
+
+        # Only after canonical_target is restored and verified valid, clean up quarantine and invalid backups.
+        _remove_recovery_dir(quarantine_dir, kind="corrupt")
+        for cdir in corrupt_dirs:
+            _remove_recovery_dir(cdir, kind="corrupt")
+        for ibdir in invalid_backups:
+            _remove_recovery_dir(ibdir, kind="invalid backup")
+        return
+
+    # Case A: canonical_target missing and backup_dirs non-empty.
+    if len(valid_backups) != 1:
+        raise OKFSerializationError(
+            f"Cannot recover missing OKF output_dir '{canonical_target}': expected 1 valid backup, "
+            f"found {len(valid_backups)} valid out of {len(backup_dirs)} backup(s): "
+            f"{[str(p) for p in backup_dirs]}"
+        )
+
+    valid_backup = valid_backups[0]
+    for sdir in staging_dirs:
+        _remove_recovery_dir(sdir, kind="staging")
+
+    _restore_and_verify_backup(valid_backup, canonical_target)
+
+    for ibdir in invalid_backups:
+        _remove_recovery_dir(ibdir, kind="invalid backup")
+    for cdir in corrupt_dirs:
+        _remove_recovery_dir(cdir, kind="corrupt")
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -1539,81 +2025,125 @@ class OKFSerializer:
         output_dir: Union[str, Path],
         *,
         validate: bool = True,
+        lock_timeout_seconds: float = 5.0,
     ) -> OKFExportResult:
-        """Render, validate, and write OKF Markdown documents + okf_manifest.json to output_dir.
+        """Render, validate, and export OKF Markdown documents + okf_manifest.json to output_dir.
 
-        Existing directory policy (M2D.2):
-        - All documents, hashes, frontmatter, and relative links are rendered and validated in
-          memory via ``render()`` before ``output_dir`` is created or modified. If validation
-          fails, any pre-existing directory contents remain completely untouched.
-        - If ``output_dir`` exists and is not a directory, ``OKFSerializationError`` is raised.
-        - Before mutating an existing export directory, any previous ``okf_manifest.json`` is
-          unlinked, stale ``*.md`` files not in the new export are removed (along with empty
-          subdirectories left behind), all new Markdown files are written, and ``okf_manifest.json``
-          is written last followed by ``validate_okf_directory()``. If post-write validation
-          fails, ``okf_manifest.json`` is removed before raising so a partial export cannot look
-          valid. Locking, staging/backup swaps, and crash recovery belong to a later milestone.
+        Ownership, synchronization, and replacement semantics (M2D.3):
+        - ``output_dir`` is exclusively owned by the OKF exporter. The full-directory backup-swap
+          replaces the entire previous contents of ``output_dir`` (including non-Markdown files),
+          while strictly preserving all unrelated sibling files and directories in ``output_dir.parent``.
+        - ``output_dir`` is validated (rejecting symlinks including broken symlinks, regular files,
+          and filesystem roots) and canonically resolved before lock acquisition or crash recovery.
+        - All documents are rendered and validated in memory via ``render()`` and staged/validated in
+          a target-scoped staging directory prior to promotion.
+        - Promotion uses a two-rename backup-swap (``output_dir -> backup_dir``, then
+          ``staging_dir -> output_dir``, then ``rmtree(backup_dir)``) under a single-writer lock.
+          This provides rollback and crash-recovery safety, but does not guarantee uninterrupted
+          directory visibility to concurrent readers that do not acquire the export lock.
         """
+        timeout_seconds = _validate_lock_timeout(lock_timeout_seconds)
         result = self.render(snapshot, validate=validate)
-        root = Path(output_dir)
-        if root.exists() and not root.is_dir():
-            raise OKFSerializationError(f"OKF output_dir exists and is not a directory: '{root}'")
-        root.mkdir(parents=True, exist_ok=True)
+        canonical_target = _validate_and_resolve_output_dir(output_dir)
+        artifact_prefix = _artifact_prefix_for_target(canonical_target)
 
-        manifest_file = root / "okf_manifest.json"
-        if manifest_file.exists():
-            if not manifest_file.is_file():
-                raise OKFSerializationError(
-                    f"Existing okf_manifest.json path is not a regular file: '{manifest_file}'"
-                )
-            manifest_file.unlink()
+        warnings: List[str] = []
+        report: Optional[OKFValidationReport] = None
 
-        expected_md_paths = {
-            rel_path for rel_path in result.rendered_files if rel_path != "okf_manifest.json"
-        }
-
-        for existing_md in sorted(root.rglob("*.md"), reverse=True):
-            if existing_md.is_symlink() or not existing_md.is_file():
-                continue
-            rel_md = existing_md.relative_to(root).as_posix()
-            if rel_md not in expected_md_paths:
-                existing_md.unlink()
-
-        for candidate_dir in sorted(
-            (p for p in root.rglob("*") if p.is_dir() and not p.is_symlink()),
-            key=lambda p: len(p.parts),
-            reverse=True,
+        with _acquire_export_lock(
+            canonical_target,
+            artifact_prefix,
+            lock_timeout_seconds=timeout_seconds,
+            warnings=warnings,
         ):
-            if not any(candidate_dir.iterdir()):
-                candidate_dir.rmdir()
+            _recover_and_prepare_output_dir(canonical_target, artifact_prefix)
 
-        for rel_path in sorted(expected_md_paths):
-            dest = root / rel_path
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_bytes(result.rendered_files[rel_path])
-
-        manifest_file.write_bytes(result.rendered_files["okf_manifest.json"])
-
-        try:
-            report = validate_okf_directory(
-                root,
-                snapshot=snapshot if validate else None,
-                raise_on_error=True,
+            staging_dir = (
+                canonical_target.parent
+                / f"{artifact_prefix}.staging.{os.getpid()}.{uuid4().hex[:8]}"
             )
-        except Exception:
-            if manifest_file.is_file():
-                manifest_file.unlink()
-            raise
+            try:
+                staging_dir.mkdir(parents=True, exist_ok=False)
+            except OSError as exc:
+                raise OKFSerializationError(
+                    f"Failed creating OKF staging directory '{staging_dir}': {exc}"
+                ) from exc
 
+            try:
+                for rel_path in sorted(result.rendered_files):
+                    if rel_path == "okf_manifest.json":
+                        continue
+                    dest = staging_dir / rel_path
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    dest.write_bytes(result.rendered_files[rel_path])
+
+                (staging_dir / "okf_manifest.json").write_bytes(
+                    result.rendered_files["okf_manifest.json"]
+                )
+
+                report = validate_okf_directory(
+                    staging_dir,
+                    snapshot=snapshot if validate else None,
+                    raise_on_error=True,
+                )
+
+                if not _target_exists_as_dir(canonical_target):
+                    try:
+                        os.replace(staging_dir, canonical_target)
+                    except OSError as exc:
+                        raise OKFSerializationError(
+                            f"Failed promoting staged OKF directory '{staging_dir}' to '{canonical_target}': {exc}"
+                        ) from exc
+                else:
+                    backup_dir = (
+                        canonical_target.parent
+                        / f"{artifact_prefix}.backup.{os.getpid()}.{uuid4().hex[:8]}"
+                    )
+                    try:
+                        os.replace(canonical_target, backup_dir)
+                    except OSError as exc:
+                        raise OKFSerializationError(
+                            f"Failed moving existing OKF output_dir '{canonical_target}' to backup '{backup_dir}': {exc}"
+                        ) from exc
+
+                    try:
+                        os.replace(staging_dir, canonical_target)
+                    except OSError as step_b_exc:
+                        try:
+                            os.replace(backup_dir, canonical_target)
+                        except OSError as rollback_exc:
+                            raise OKFSerializationError(
+                                f"Failed promoting staged OKF directory '{staging_dir}' to '{canonical_target}' "
+                                f"and failed rolling back backup '{backup_dir}': "
+                                f"promote={step_b_exc}; rollback={rollback_exc}"
+                            ) from step_b_exc
+                        raise OKFSerializationError(
+                            f"Failed promoting staged OKF directory '{staging_dir}' to '{canonical_target}'; "
+                            f"restored prior export from '{backup_dir}': {step_b_exc}"
+                        ) from step_b_exc
+
+                    try:
+                        shutil.rmtree(backup_dir)
+                    except OSError as cleanup_exc:
+                        warnings.append(
+                            f"OKF post-swap backup cleanup warning for '{backup_dir}': {cleanup_exc}"
+                        )
+            finally:
+                if staging_dir.exists():
+                    shutil.rmtree(staging_dir, ignore_errors=True)
+
+        assert report is not None
+        manifest_file = canonical_target / "okf_manifest.json"
         return OKFExportResult(
             snapshot_id=result.snapshot_id,
-            output_dir=root,
+            output_dir=canonical_target,
             manifest_path=manifest_file,
             documents=result.documents,
             entity_registry=result.entity_registry,
             rendered_files=result.rendered_files,
             manifest=result.manifest,
             validation=report,
+            warnings=tuple(warnings),
         )
 
     def _base_envelope(
