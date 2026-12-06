@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import (
     Any,
+    Callable,
     Dict,
     Iterator,
     List,
@@ -106,6 +107,17 @@ _REQUIRED_DOC_RECORD_KEYS = frozenset(
 _VALID_DOC_TYPES = frozenset(
     {"repository", "configuration", "dependency", "module", "test_module"}
 )
+
+_ALLOWED_OKF_DOC_DIRS = frozenset(
+    {"configurations", "dependencies", "modules", "tests"}
+)
+
+_DOC_TYPE_DIR_MAP: Mapping[str, str] = {
+    "configuration": "configurations",
+    "dependency": "dependencies",
+    "module": "modules",
+    "test_module": "tests",
+}
 
 _REQUIRED_FRONTMATTER_KEYS = (
     "okf_version",
@@ -704,6 +716,88 @@ def _validate_relative_doc_path(path: str) -> PurePosixPath:
     return posix
 
 
+def _validate_previous_manifest_doc_path(doc_path: Any) -> PurePosixPath:
+    """Strictly validate a prior manifest doc_path before any filesystem access."""
+    if (
+        not isinstance(doc_path, str)
+        or not doc_path
+        or "\\" in doc_path
+        or "\x00" in doc_path
+        or doc_path.startswith("/")
+        or doc_path.endswith("/")
+    ):
+        raise OKFSerializationError(f"Invalid previous manifest doc_path: {doc_path!r}")
+    if any(part in ("", ".", "..") for part in doc_path.split("/")):
+        raise OKFSerializationError(
+            f"Unnormalized or traversing previous manifest doc_path: {doc_path!r}"
+        )
+    posix = PurePosixPath(doc_path)
+    if posix.as_posix() != doc_path:
+        raise OKFSerializationError(
+            f"Unnormalized previous manifest doc_path: {doc_path!r}"
+        )
+    parts = posix.parts
+    if parts == ("repository.md",):
+        return posix
+    if (
+        len(parts) == 2
+        and parts[0] in _ALLOWED_OKF_DOC_DIRS
+        and parts[1].endswith(".md")
+        and len(parts[1]) > 3
+        and not parts[1].startswith(".")
+    ):
+        return posix
+    raise OKFSerializationError(
+        f"Previous manifest doc_path outside allowed OKF locations: {doc_path!r}"
+    )
+
+
+def _verify_safe_existing_path(
+    canonical_target: Path,
+    rel_doc_path: Union[str, PurePosixPath],
+) -> Path:
+    """Validate rel_doc_path and inspect every existing path component via os.lstat."""
+    doc_posix = _validate_previous_manifest_doc_path(str(rel_doc_path))
+    try:
+        target_stat = os.lstat(canonical_target)
+    except OSError as exc:
+        raise OKFSerializationError(
+            f"Failed inspecting OKF directory '{canonical_target}': {exc}"
+        ) from exc
+    if stat.S_ISLNK(target_stat.st_mode) or not stat.S_ISDIR(target_stat.st_mode):
+        raise OKFSerializationError(
+            f"OKF target '{canonical_target}' is not a real directory"
+        )
+
+    cur = canonical_target
+    parts = doc_posix.parts
+    for dir_part in parts[:-1]:
+        cur = cur / dir_part
+        try:
+            dir_stat = os.lstat(cur)
+        except OSError as exc:
+            raise OKFSerializationError(
+                f"Failed inspecting OKF parent directory '{cur}': {exc}"
+            ) from exc
+        if stat.S_ISLNK(dir_stat.st_mode) or not stat.S_ISDIR(dir_stat.st_mode):
+            raise OKFSerializationError(
+                f"Unsafe OKF parent directory (symlink or non-directory): '{cur}'"
+            )
+
+    leaf = cur / parts[-1]
+    try:
+        leaf_stat = os.lstat(leaf)
+    except OSError as exc:
+        raise OKFSerializationError(
+            f"Failed inspecting OKF document '{leaf}': {exc}"
+        ) from exc
+    if stat.S_ISLNK(leaf_stat.st_mode) or not stat.S_ISREG(leaf_stat.st_mode):
+        raise OKFSerializationError(
+            f"Unsafe OKF document (symlink or non-regular file): '{leaf}'"
+        )
+    return leaf
+
+
 def compute_relative_link(
     source_doc_path: str,
     target_doc_path: str,
@@ -1221,6 +1315,38 @@ class _BaseRenderInputs:
     canonical_payload: Mapping[str, Any]
     render_input_hash: str
 
+    @property
+    def primary_entity_content_hash(self) -> str:
+        """Return the content hash of this document's primary entity."""
+        return dict(self.entity_content_hashes)[self.entity_id]
+
+
+@dataclass(frozen=True)
+class _DocPlanEntry:
+    """Manifest-comparable identity and hash projection for one OKF document."""
+
+    doc_id: str
+    doc_path: str
+    doc_type: DocumentType
+    entity_ids: Tuple[str, ...]
+    primary_entity_content_hash: str
+    aggregate_content_hash: str
+    render_input_hash: str
+
+
+@dataclass(frozen=True)
+class _ExistingExportVerification:
+    """Result of verifying an existing on-disk OKF export before incremental planning."""
+
+    trusted: bool
+    compatible: bool
+    is_noop: bool
+    fallback_reason: Optional[str]
+    previous_snapshot_id: Optional[str]
+    prev_manifest: Optional[Mapping[str, Any]]
+    verified_bytes_by_path: Mapping[str, bytes]
+    verified_manifest_bytes: Optional[bytes]
+
 
 @dataclass(frozen=True)
 class _RepositoryRenderInputs(_BaseRenderInputs):
@@ -1400,6 +1526,249 @@ def _split_frontmatter_and_body(text: str) -> Tuple[str, str]:
     return yaml_text, body_text
 
 
+class _UniqueKeySafeLoader(yaml.SafeLoader):
+    """PyYAML SafeLoader that rejects duplicate or unhashable keys in any YAML mapping."""
+
+
+def _construct_mapping_unique(
+    loader: yaml.SafeLoader,
+    node: yaml.MappingNode,
+    deep: bool = False,
+) -> Dict[Any, Any]:
+    mapping: Dict[Any, Any] = {}
+    for key_node, value_node in node.value:
+        key_val = loader.construct_object(key_node, deep=deep)
+        try:
+            seen = key_val in mapping
+        except TypeError as exc:
+            raise OKFSerializationError(
+                f"Unhashable YAML mapping key detected: {key_val!r}"
+            ) from exc
+        if seen:
+            raise OKFSerializationError(
+                f"Duplicate YAML mapping key detected: {key_val!r}"
+            )
+        mapping[key_val] = loader.construct_object(value_node, deep=deep)
+    return mapping
+
+
+_UniqueKeySafeLoader.add_constructor(
+    yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG,
+    _construct_mapping_unique,
+)
+
+
+def _format_single_line_yaml_scalar(key: str, value: str) -> str:
+    """Format one top-level YAML scalar pair with _render_yaml_document's exact safe_dump settings."""
+    if not isinstance(value, str) or not value or "\r" in value or "\n" in value:
+        raise OKFSerializationError(
+            f"Envelope scalar '{key}' must be a single-line non-empty string"
+        )
+    rendered = yaml.safe_dump(
+        {key: value},
+        sort_keys=False,
+        allow_unicode=True,
+        default_flow_style=False,
+        width=1000,
+    ).rstrip("\n")
+    if "\n" in rendered or "\r" in rendered:
+        raise OKFSerializationError(
+            f"Envelope scalar '{key}' did not serialize to a single YAML line"
+        )
+    return rendered
+
+
+def _refresh_reused_document_envelope(
+    raw_bytes: bytes,
+    *,
+    snapshot_id: str,
+    content_fingerprint: str,
+) -> bytes:
+    """Safely update only top-level snapshot_id and content_fingerprint YAML scalars in raw_bytes."""
+    if not _SHA256_64_RE.fullmatch(content_fingerprint):
+        raise OKFSerializationError(
+            f"Invalid content_fingerprint for envelope refresh: {content_fingerprint!r}"
+        )
+    if b"\r" in raw_bytes:
+        raise OKFSerializationError("Reused document contains CR line endings")
+    try:
+        text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise OKFSerializationError(f"Reused document is not valid UTF-8: {exc}") from exc
+
+    if not text.startswith("---\n"):
+        raise OKFSerializationError(
+            "Reused document must begin with YAML frontmatter delimiter '---\\n'"
+        )
+    end_idx = text.find("\n---\n", 4)
+    if end_idx < 4:
+        raise OKFSerializationError(
+            "Reused document has missing or empty YAML frontmatter block"
+        )
+
+    yaml_text = text[4:end_idx]
+    body_tail = text[end_idx:]
+
+    try:
+        orig_parsed = yaml.load(yaml_text, Loader=_UniqueKeySafeLoader)
+        root_node = yaml.compose(yaml_text, Loader=yaml.SafeLoader)
+    except OKFSerializationError:
+        raise
+    except yaml.YAMLError as exc:
+        raise OKFSerializationError(
+            f"Malformed YAML frontmatter in reused document: {exc}"
+        ) from exc
+
+    if not isinstance(orig_parsed, dict) or not isinstance(root_node, yaml.MappingNode):
+        raise OKFSerializationError(
+            "Reused document YAML frontmatter must decode to a mapping"
+        )
+
+    targets = {"snapshot_id": snapshot_id, "content_fingerprint": content_fingerprint}
+    replacements: List[Tuple[int, int, str]] = []
+    seen_targets: Set[str] = set()
+
+    for key_node, value_node in root_node.value:
+        if not isinstance(key_node, yaml.ScalarNode):
+            continue
+        key_name = key_node.value
+        if key_name not in targets:
+            continue
+        if key_name in seen_targets:
+            raise OKFSerializationError(
+                f"Duplicate top-level envelope key '{key_name}' in frontmatter"
+            )
+        seen_targets.add(key_name)
+
+        if key_node.start_mark.column != 0 or key_node.style is not None:
+            raise OKFSerializationError(
+                f"Unsafe frontmatter key formatting for '{key_name}'"
+            )
+        if not isinstance(value_node, yaml.ScalarNode):
+            raise OKFSerializationError(
+                f"Frontmatter '{key_name}' must be an unaliased YAML scalar"
+            )
+        if value_node.tag != "tag:yaml.org,2002:str":
+            raise OKFSerializationError(
+                f"Frontmatter '{key_name}' must be a plain/quoted string scalar"
+            )
+        if value_node.style in ("|", ">"):
+            raise OKFSerializationError(
+                f"Frontmatter '{key_name}' cannot use a YAML block scalar"
+            )
+
+        start_i = key_node.start_mark.index
+        end_i = value_node.end_mark.index
+        key_span = yaml_text[start_i : key_node.end_mark.index]
+        val_span = yaml_text[value_node.start_mark.index : end_i]
+        if key_span != key_name or (
+            value_node.style is None and val_span != value_node.value
+        ) or (
+            value_node.style in ("'", '"')
+            and not (val_span.startswith(value_node.style) and val_span.endswith(value_node.style))
+        ):
+            raise OKFSerializationError(
+                f"Frontmatter '{key_name}' contains unsafe YAML anchor, tag, or quoting"
+            )
+        raw_span = yaml_text[start_i:end_i]
+        if "\n" in raw_span or "\r" in raw_span:
+            raise OKFSerializationError(
+                f"Frontmatter '{key_name}' spans multiple lines"
+            )
+        trailing = yaml_text[end_i:]
+        if trailing and not trailing.startswith("\n"):
+            raise OKFSerializationError(
+                f"Frontmatter '{key_name}' has unexpected trailing text on envelope line"
+            )
+
+        formatted = _format_single_line_yaml_scalar(key_name, targets[key_name])
+        replacements.append((start_i, end_i, formatted))
+
+    if seen_targets != set(targets.keys()):
+        missing = sorted(set(targets.keys()) - seen_targets)
+        raise OKFSerializationError(
+            f"Reused document frontmatter missing required top-level envelope keys: {missing}"
+        )
+
+    new_yaml_text = yaml_text
+    for start_i, end_i, formatted in sorted(replacements, key=lambda item: item[0], reverse=True):
+        new_yaml_text = f"{new_yaml_text[:start_i]}{formatted}{new_yaml_text[end_i:]}"
+
+    try:
+        rewritten_parsed = yaml.load(new_yaml_text, Loader=_UniqueKeySafeLoader)
+    except OKFSerializationError:
+        raise
+    except yaml.YAMLError as exc:
+        raise OKFSerializationError(
+            f"Rewritten YAML frontmatter failed verification parse: {exc}"
+        ) from exc
+
+    if not isinstance(rewritten_parsed, dict):
+        raise OKFSerializationError("Rewritten YAML frontmatter is not a mapping")
+    if (
+        rewritten_parsed.get("snapshot_id") != snapshot_id
+        or rewritten_parsed.get("content_fingerprint") != content_fingerprint
+    ):
+        raise OKFSerializationError(
+            "Rewritten YAML frontmatter failed envelope value verification"
+        )
+    orig_rest = {k: v for k, v in orig_parsed.items() if k not in targets}
+    new_rest = {k: v for k, v in rewritten_parsed.items() if k not in targets}
+    if new_rest != orig_rest:
+        raise OKFSerializationError(
+            "Rewritten YAML frontmatter unexpectedly altered non-envelope fields"
+        )
+
+    refreshed_bytes = f"---\n{new_yaml_text}{body_tail}".encode("utf-8")
+    if b"\r" in refreshed_bytes:
+        raise OKFSerializationError("Rewritten document contains CR bytes")
+    return refreshed_bytes
+
+
+def _plan_document_updates(
+    new_plan_by_path: Mapping[str, Union[_DocPlanEntry, _BaseRenderInputs]],
+    prev_manifest: Mapping[str, Any],
+    *,
+    new_snapshot_id: str,
+) -> Tuple[List[str], List[str], List[str], List[str]]:
+    """Classify added, updated, reused, and deleted doc_paths in deterministic sorted order."""
+    prev_docs = {rec["doc_path"]: rec for rec in prev_manifest["documents"]}
+    snapshot_id_changed = prev_manifest.get("snapshot_id") != new_snapshot_id
+
+    added_paths: List[str] = []
+    updated_paths: List[str] = []
+    reused_paths: List[str] = []
+    deleted_paths: List[str] = sorted(set(prev_docs) - set(new_plan_by_path))
+
+    for doc_path in sorted(new_plan_by_path):
+        new_entry = new_plan_by_path[doc_path]
+        prev_rec = prev_docs.get(doc_path)
+        if prev_rec is None:
+            added_paths.append(doc_path)
+            continue
+
+        is_identical_doc = (
+            prev_rec.get("doc_id") == new_entry.doc_id
+            and prev_rec.get("doc_type") == new_entry.doc_type
+            and tuple(prev_rec.get("entity_ids", ())) == tuple(new_entry.entity_ids)
+            and prev_rec.get("primary_entity_content_hash")
+            == new_entry.primary_entity_content_hash
+            and prev_rec.get("aggregate_content_hash") == new_entry.aggregate_content_hash
+            and prev_rec.get("render_input_hash") == new_entry.render_input_hash
+        )
+        # repository.md renders snapshot_id inside its Markdown body, so snapshot_id
+        # transitions cannot be satisfied by YAML-only envelope refresh.
+        requires_repo_body_rerender = (
+            new_entry.doc_type == "repository" and snapshot_id_changed
+        )
+        if is_identical_doc and not requires_repo_body_rerender:
+            reused_paths.append(doc_path)
+        else:
+            updated_paths.append(doc_path)
+
+    return added_paths, updated_paths, reused_paths, deleted_paths
+
+
 def _validate_manifest_link(
     errors: List[str],
     *,
@@ -1457,6 +1826,7 @@ def _validate_rendered_bundle(
     manifest: Mapping[str, Any],
     file_bytes_by_path: Mapping[str, bytes],
     snapshot: Optional[RepositorySnapshot] = None,
+    expected_okf_version: str = OKF_VERSION,
 ) -> OKFValidationReport:
     """Validate manifest structure, hashes, YAML frontmatter, relative links, and coverage."""
     errors: List[str] = []
@@ -1474,7 +1844,7 @@ def _validate_rendered_bundle(
 
     raw_docs = manifest.get("documents")
     raw_registry = manifest.get("entity_registry")
-    if manifest.get("okf_version") != OKF_VERSION:
+    if manifest.get("okf_version") != expected_okf_version:
         errors.append(
             f"Unsupported or mismatched manifest okf_version: {manifest.get('okf_version')!r}"
         )
@@ -2074,19 +2444,343 @@ def validate_okf_directory(
     return report
 
 
+def _untrusted_export(fallback_reason: str) -> _ExistingExportVerification:
+    """Construct an untrusted verification result with previous_snapshot_id strictly None."""
+    return _ExistingExportVerification(
+        trusted=False,
+        compatible=False,
+        is_noop=False,
+        fallback_reason=fallback_reason,
+        previous_snapshot_id=None,
+        prev_manifest=None,
+        verified_bytes_by_path={},
+        verified_manifest_bytes=None,
+    )
+
+
+def _json_object_no_duplicates(pairs: Sequence[Tuple[str, Any]]) -> Dict[str, Any]:
+    """Decode a JSON object while rejecting duplicate keys at every nesting level."""
+    obj: Dict[str, Any] = {}
+    for key, val in pairs:
+        if key in obj:
+            raise OKFSerializationError(f"Duplicate JSON object key detected: {key!r}")
+        obj[key] = val
+    return obj
+
+
+def _validate_manifest_schema_for_incremental(
+    manifest: Mapping[str, Any],
+) -> Tuple[Optional[str], Set[str], Dict[str, Mapping[str, Any]]]:
+    """Validate prior manifest schema and all doc_paths before touching document files."""
+    if not _REQUIRED_MANIFEST_KEYS.issubset(manifest.keys()):
+        return "corrupt_manifest", set(), {}
+    for mkey in ("okf_version", "snapshot_id", "repo_id", "schema_version", "scanner_version"):
+        if not isinstance(manifest.get(mkey), str) or not manifest[mkey]:
+            return "corrupt_manifest", set(), {}
+    commit_sha = manifest.get("commit_sha")
+    if commit_sha is not None and not isinstance(commit_sha, str):
+        return "corrupt_manifest", set(), {}
+    content_fp = manifest.get("content_fingerprint")
+    if not isinstance(content_fp, str) or not _SHA256_64_RE.fullmatch(content_fp):
+        return "corrupt_manifest", set(), {}
+
+    raw_docs = manifest.get("documents")
+    raw_registry = manifest.get("entity_registry")
+    if not isinstance(raw_docs, list) or not isinstance(raw_registry, dict):
+        return "corrupt_manifest", set(), {}
+
+    expected_doc_paths: Set[str] = set()
+    seen_doc_ids: Set[str] = set()
+    doc_records_by_path: Dict[str, Mapping[str, Any]] = {}
+    repo_doc_count = 0
+
+    for rec in raw_docs:
+        if not isinstance(rec, dict) or not _REQUIRED_DOC_RECORD_KEYS.issubset(rec.keys()):
+            return "corrupt_manifest", set(), {}
+        doc_id = rec.get("doc_id")
+        if not isinstance(doc_id, str) or not doc_id or doc_id in seen_doc_ids:
+            return "corrupt_manifest", set(), {}
+        doc_type = rec.get("doc_type")
+        if not isinstance(doc_type, str) or doc_type not in _VALID_DOC_TYPES:
+            return "corrupt_manifest", set(), {}
+        for hkey in ("primary_entity_content_hash", "aggregate_content_hash", "document_sha256"):
+            hval = rec.get(hkey)
+            if not isinstance(hval, str) or not _SHA256_64_RE.fullmatch(hval):
+                return "corrupt_manifest", set(), {}
+        if "render_input_hash" in rec and rec["render_input_hash"] is not None:
+            rhval = rec["render_input_hash"]
+            if not isinstance(rhval, str) or not _SHA256_64_RE.fullmatch(rhval):
+                return "corrupt_manifest", set(), {}
+        rec_eids = rec.get("entity_ids")
+        if not isinstance(rec_eids, list) or not rec_eids or not all(
+            isinstance(eid, str) and eid for eid in rec_eids
+        ):
+            return "corrupt_manifest", set(), {}
+
+        doc_path = rec.get("doc_path")
+        try:
+            doc_posix = _validate_previous_manifest_doc_path(doc_path)
+        except OKFSerializationError:
+            return "unsafe_or_corrupt_existing_tree", set(), {}
+        if doc_path in expected_doc_paths:
+            return "corrupt_manifest", set(), {}
+
+        parts = doc_posix.parts
+        if doc_type == "repository":
+            if doc_path != "repository.md":
+                return "corrupt_manifest", set(), {}
+            repo_doc_count += 1
+            if repo_doc_count > 1:
+                return "corrupt_manifest", set(), {}
+        else:
+            expected_dir = _DOC_TYPE_DIR_MAP[doc_type]
+            if len(parts) != 2 or parts[0] != expected_dir:
+                return "corrupt_manifest", set(), {}
+
+        seen_doc_ids.add(doc_id)
+        expected_doc_paths.add(doc_path)
+        doc_records_by_path[doc_path] = rec
+
+    if repo_doc_count != 1:
+        return "corrupt_manifest", set(), {}
+
+    for eid, loc in raw_registry.items():
+        if (
+            not isinstance(eid, str)
+            or not eid
+            or not isinstance(loc, dict)
+            or "doc_path" not in loc
+            or "anchor" not in loc
+            or not isinstance(loc["doc_path"], str)
+            or (loc["anchor"] is not None and not isinstance(loc["anchor"], str))
+        ):
+            return "corrupt_manifest", set(), {}
+        try:
+            _validate_previous_manifest_doc_path(loc["doc_path"])
+        except OKFSerializationError:
+            return "unsafe_or_corrupt_existing_tree", set(), {}
+        if loc["doc_path"] not in expected_doc_paths:
+            return "corrupt_manifest", set(), {}
+
+    return None, expected_doc_paths, doc_records_by_path
+
+
+def _walk_and_verify_safe_tree(
+    canonical_target: Path,
+    expected_doc_paths: Set[str],
+) -> Optional[str]:
+    """Walk canonical_target via lstat without following symlinks and verify file layout."""
+    walk_errors: List[OSError] = []
+    disk_md_paths: Set[str] = set()
+
+    for dirpath_str, dirnames, filenames in os.walk(
+        canonical_target,
+        topdown=True,
+        followlinks=False,
+        onerror=walk_errors.append,
+    ):
+        if walk_errors:
+            return "unsafe_or_corrupt_existing_tree"
+        dirpath = Path(dirpath_str)
+        is_root = dirpath == canonical_target
+
+        for dname in dirnames:
+            if not is_root or dname not in _ALLOWED_OKF_DOC_DIRS:
+                return "unsafe_or_corrupt_existing_tree"
+            dpath = dirpath / dname
+            try:
+                dst = os.lstat(dpath)
+            except OSError:
+                return "unsafe_or_corrupt_existing_tree"
+            if stat.S_ISLNK(dst.st_mode) or not stat.S_ISDIR(dst.st_mode):
+                return "unsafe_or_corrupt_existing_tree"
+
+        for fname in filenames:
+            fpath = dirpath / fname
+            try:
+                fst = os.lstat(fpath)
+            except OSError:
+                return "unsafe_or_corrupt_existing_tree"
+            if stat.S_ISLNK(fst.st_mode) or not stat.S_ISREG(fst.st_mode):
+                return "unsafe_or_corrupt_existing_tree"
+            rel_path = fpath.relative_to(canonical_target).as_posix()
+            if rel_path == "okf_manifest.json":
+                continue
+            if fname.endswith(".md"):
+                if rel_path not in expected_doc_paths:
+                    return "corrupt_existing_export"
+                disk_md_paths.add(rel_path)
+
+    if walk_errors:
+        return "unsafe_or_corrupt_existing_tree"
+
+    for doc_path in sorted(expected_doc_paths):
+        try:
+            _verify_safe_existing_path(canonical_target, doc_path)
+        except OKFSerializationError:
+            leaf = canonical_target / doc_path
+            try:
+                os.lstat(leaf)
+            except FileNotFoundError:
+                return "corrupt_existing_export"
+            except OSError:
+                return "unsafe_or_corrupt_existing_tree"
+            return "unsafe_or_corrupt_existing_tree"
+
+    if disk_md_paths != expected_doc_paths:
+        return "corrupt_existing_export"
+    return None
+
+
+def _verify_existing_export_for_incremental(
+    canonical_target: Path,
+    snapshot: RepositorySnapshot,
+    *,
+    validate: bool = True,
+) -> _ExistingExportVerification:
+    """Verify prior on-disk OKF export security, integrity, and compatibility before reuse."""
+    try:
+        root_stat = os.lstat(canonical_target)
+    except FileNotFoundError:
+        return _untrusted_export("missing_existing_export")
+    except OSError:
+        return _untrusted_export("unsafe_or_corrupt_existing_tree")
+    if stat.S_ISLNK(root_stat.st_mode) or not stat.S_ISDIR(root_stat.st_mode):
+        return _untrusted_export("unsafe_or_corrupt_existing_tree")
+
+    manifest_path = canonical_target / "okf_manifest.json"
+    try:
+        manifest_stat = os.lstat(manifest_path)
+    except FileNotFoundError:
+        return _untrusted_export("missing_manifest")
+    except OSError:
+        return _untrusted_export("unsafe_or_corrupt_existing_tree")
+    if stat.S_ISLNK(manifest_stat.st_mode) or not stat.S_ISREG(manifest_stat.st_mode):
+        return _untrusted_export("unsafe_or_corrupt_existing_tree")
+
+    try:
+        manifest_bytes = manifest_path.read_bytes()
+        prev_manifest = json.loads(
+            manifest_bytes.decode("utf-8"),
+            object_pairs_hook=_json_object_no_duplicates,
+        )
+    except (
+        OSError,
+        UnicodeDecodeError,
+        json.JSONDecodeError,
+        OKFSerializationError,
+        RecursionError,
+    ):
+        return _untrusted_export("corrupt_manifest")
+    if not isinstance(prev_manifest, dict):
+        return _untrusted_export("corrupt_manifest")
+
+    schema_err, expected_doc_paths, doc_records_by_path = (
+        _validate_manifest_schema_for_incremental(prev_manifest)
+    )
+    if schema_err is not None:
+        return _untrusted_export(schema_err)
+
+    tree_err = _walk_and_verify_safe_tree(canonical_target, expected_doc_paths)
+    if tree_err is not None:
+        return _untrusted_export(tree_err)
+
+    verified_bytes_by_path: Dict[str, bytes] = {}
+    for doc_path in sorted(expected_doc_paths):
+        doc_file = canonical_target / doc_path
+        try:
+            raw_bytes = doc_file.read_bytes()
+        except OSError:
+            return _untrusted_export("corrupt_existing_export")
+        if b"\r" in raw_bytes:
+            return _untrusted_export("corrupt_existing_export")
+        if _sha256_bytes(raw_bytes) != doc_records_by_path[doc_path]["document_sha256"]:
+            return _untrusted_export("corrupt_existing_export")
+        verified_bytes_by_path[doc_path] = raw_bytes
+
+    if validate:
+        bundle_report = _validate_rendered_bundle(
+            manifest=prev_manifest,
+            file_bytes_by_path=verified_bytes_by_path,
+            snapshot=None,
+            expected_okf_version=prev_manifest["okf_version"],
+        )
+        if not bundle_report.is_valid:
+            return _untrusted_export("corrupt_existing_export")
+
+    prev_snap_id = prev_manifest["snapshot_id"]
+    envelope_compatible = (
+        prev_manifest["okf_version"] == OKF_VERSION
+        and prev_manifest["repo_id"] == snapshot.repository.id
+        and prev_manifest["schema_version"] == snapshot.schema_version
+        and prev_manifest["scanner_version"] == snapshot.scanner_version
+        and prev_manifest["commit_sha"] == snapshot.commit_sha
+    )
+    if not envelope_compatible:
+        return _ExistingExportVerification(
+            trusted=True,
+            compatible=False,
+            is_noop=False,
+            fallback_reason="snapshot_envelope_incompatible",
+            previous_snapshot_id=prev_snap_id,
+            prev_manifest=prev_manifest,
+            verified_bytes_by_path=verified_bytes_by_path,
+            verified_manifest_bytes=manifest_bytes,
+        )
+
+    if any(rec.get("render_input_hash") is None for rec in doc_records_by_path.values()):
+        return _ExistingExportVerification(
+            trusted=True,
+            compatible=False,
+            is_noop=False,
+            fallback_reason="missing_render_input_hash",
+            previous_snapshot_id=prev_snap_id,
+            prev_manifest=prev_manifest,
+            verified_bytes_by_path=verified_bytes_by_path,
+            verified_manifest_bytes=manifest_bytes,
+        )
+
+    is_noop_candidate = (
+        prev_snap_id == snapshot.id
+        and prev_manifest["content_fingerprint"] == snapshot.content_fingerprint
+    )
+    if is_noop_candidate and validate:
+        noop_report = _validate_rendered_bundle(
+            manifest=prev_manifest,
+            file_bytes_by_path=verified_bytes_by_path,
+            snapshot=snapshot,
+            expected_okf_version=OKF_VERSION,
+        )
+        if not noop_report.is_valid:
+            return _untrusted_export("corrupt_existing_export")
+
+    return _ExistingExportVerification(
+        trusted=True,
+        compatible=True,
+        is_noop=is_noop_candidate,
+        fallback_reason=None,
+        previous_snapshot_id=prev_snap_id,
+        prev_manifest=prev_manifest,
+        verified_bytes_by_path=verified_bytes_by_path,
+        verified_manifest_bytes=manifest_bytes,
+    )
+
+
 class OKFSerializer:
     """Deterministic serializer transforming a validated RepositorySnapshot into OKF Markdown."""
 
-    def render(
+    def _prepare_render_state(
         self,
         snapshot: RepositorySnapshot,
-        *,
-        validate: bool = True,
-    ) -> OKFExportResult:
-        """Render and validate all OKF documents and okf_manifest.json in memory."""
-        if validate:
-            validate_repository_snapshot(snapshot, raise_on_error=True)
-
+    ) -> Tuple[
+        _RegistryState,
+        Dict[str, str],
+        Dict[str, List[KnowledgeEdge]],
+        Dict[str, List[KnowledgeEdge]],
+        Dict[str, List[SymbolEntity]],
+        Dict[str, List[ImportResolution]],
+    ]:
+        """Build entity registry, content hashes, and indexed edges/symbols/resolutions."""
         reg = _build_registry(snapshot)
         entity_hashes = _compute_entity_hashes(snapshot)
 
@@ -2136,22 +2830,31 @@ class OKFSerializer:
                     context=f"ImportResolution '{res.resolution_id}' candidate_target_id",
                 )
 
-        rendered_docs: List[Tuple[KnowledgeDocumentRecord, bytes]] = []
+        return reg, entity_hashes, edges_by_source, edges_by_target, syms_by_mod, resolutions_by_mod
 
-        # 1. repository.md
-        rendered_docs.append(
-            self._render_repository_doc(
+    def _build_all_render_inputs(
+        self,
+        snapshot: RepositorySnapshot,
+        *,
+        reg: _RegistryState,
+        entity_hashes: Mapping[str, str],
+        edges_by_source: Mapping[str, Sequence[KnowledgeEdge]],
+        edges_by_target: Mapping[str, Sequence[KnowledgeEdge]],
+        syms_by_mod: Mapping[str, Sequence[SymbolEntity]],
+        resolutions_by_mod: Mapping[str, Sequence[ImportResolution]],
+    ) -> Dict[str, _BaseRenderInputs]:
+        """Build complete render-input descriptors for every document in sorted doc_path order."""
+        all_inputs: List[_BaseRenderInputs] = [
+            self._build_repository_render_inputs(
                 snapshot,
                 reg=reg,
                 entity_hashes=entity_hashes,
                 edges_by_source=edges_by_source,
             )
-        )
-
-        # 2. configurations/*.md
+        ]
         for cfg in sorted(snapshot.configurations, key=lambda item: item.file_path):
-            rendered_docs.append(
-                self._render_configuration_doc(
+            all_inputs.append(
+                self._build_configuration_render_inputs(
                     snapshot,
                     cfg,
                     reg=reg,
@@ -2160,11 +2863,9 @@ class OKFSerializer:
                     edges_by_target=edges_by_target,
                 )
             )
-
-        # 3. dependencies/*.md
         for dep in sorted(snapshot.dependencies, key=lambda item: item.id):
-            rendered_docs.append(
-                self._render_dependency_doc(
+            all_inputs.append(
+                self._build_dependency_render_inputs(
                     snapshot,
                     dep,
                     reg=reg,
@@ -2172,11 +2873,9 @@ class OKFSerializer:
                     edges_by_target=edges_by_target,
                 )
             )
-
-        # 4. modules/*.md & tests/*.md
         for mod in sorted(snapshot.modules, key=lambda item: item.file_path):
-            rendered_docs.append(
-                self._render_module_doc(
+            all_inputs.append(
+                self._build_module_render_inputs(
                     snapshot,
                     mod,
                     symbols=syms_by_mod.get(mod.id, ()),
@@ -2187,8 +2886,112 @@ class OKFSerializer:
                     edges_by_target=edges_by_target,
                 )
             )
+        all_inputs.sort(key=lambda item: item.doc_path)
+        return {item.doc_path: item for item in all_inputs}
 
-        rendered_docs.sort(key=lambda pair: pair[0].doc_path)
+    def _render_doc_from_inputs(
+        self,
+        inputs: _BaseRenderInputs,
+        *,
+        snapshot_id: str,
+        content_fingerprint: str,
+    ) -> Tuple[KnowledgeDocumentRecord, bytes]:
+        """Render a single OKF document exclusively from its canonical render-input descriptor."""
+        if isinstance(inputs, _RepositoryRenderInputs):
+            return self._render_repository_doc_from_inputs(
+                inputs,
+                snapshot_id=snapshot_id,
+                content_fingerprint=content_fingerprint,
+            )
+        if isinstance(inputs, _ConfigurationRenderInputs):
+            return self._render_configuration_doc_from_inputs(
+                inputs,
+                snapshot_id=snapshot_id,
+                content_fingerprint=content_fingerprint,
+            )
+        if isinstance(inputs, _DependencyRenderInputs):
+            return self._render_dependency_doc_from_inputs(
+                inputs,
+                snapshot_id=snapshot_id,
+                content_fingerprint=content_fingerprint,
+            )
+        if isinstance(inputs, _ModuleRenderInputs):
+            return self._render_module_doc_from_inputs(
+                inputs,
+                snapshot_id=snapshot_id,
+                content_fingerprint=content_fingerprint,
+            )
+        raise OKFSerializationError(f"Unsupported render-input descriptor: {type(inputs).__name__}")
+
+    def _refresh_reused_document_or_fallback(
+        self,
+        inputs: _BaseRenderInputs,
+        *,
+        existing_bytes: bytes,
+        snapshot_id: str,
+        content_fingerprint: str,
+        allow_fallback: bool = False,
+    ) -> Tuple[KnowledgeDocumentRecord, bytes, bool]:
+        """Refresh a reused document's YAML envelope or fall back to rendering it individually."""
+        try:
+            refreshed_bytes = _refresh_reused_document_envelope(
+                existing_bytes,
+                snapshot_id=snapshot_id,
+                content_fingerprint=content_fingerprint,
+            )
+        except OKFSerializationError:
+            # Per-document fallback is always permitted even when allow_fallback=False,
+            # which governs full-export fallback only.
+            _ = allow_fallback
+            rec, rendered_bytes = self._render_doc_from_inputs(
+                inputs,
+                snapshot_id=snapshot_id,
+                content_fingerprint=content_fingerprint,
+            )
+            return rec, rendered_bytes, True
+
+        record = KnowledgeDocumentRecord(
+            doc_id=inputs.doc_id,
+            doc_path=inputs.doc_path,
+            doc_type=inputs.doc_type,
+            entity_ids=inputs.entity_ids,
+            primary_entity_content_hash=inputs.primary_entity_content_hash,
+            aggregate_content_hash=inputs.aggregate_content_hash,
+            document_sha256=_sha256_bytes(refreshed_bytes),
+            render_input_hash=inputs.render_input_hash,
+        )
+        return record, refreshed_bytes, False
+
+    def render(
+        self,
+        snapshot: RepositorySnapshot,
+        *,
+        validate: bool = True,
+    ) -> OKFExportResult:
+        """Render and validate all OKF documents and okf_manifest.json in memory."""
+        if validate:
+            validate_repository_snapshot(snapshot, raise_on_error=True)
+
+        reg, entity_hashes, edges_by_source, edges_by_target, syms_by_mod, resolutions_by_mod = (
+            self._prepare_render_state(snapshot)
+        )
+        inputs_by_path = self._build_all_render_inputs(
+            snapshot,
+            reg=reg,
+            entity_hashes=entity_hashes,
+            edges_by_source=edges_by_source,
+            edges_by_target=edges_by_target,
+            syms_by_mod=syms_by_mod,
+            resolutions_by_mod=resolutions_by_mod,
+        )
+        rendered_docs = [
+            self._render_doc_from_inputs(
+                doc_inputs,
+                snapshot_id=snapshot.id,
+                content_fingerprint=snapshot.content_fingerprint,
+            )
+            for doc_inputs in inputs_by_path.values()
+        ]
         doc_records = tuple(rec for rec, _ in rendered_docs)
         rendered_files: Dict[str, bytes] = {rec.doc_path: payload for rec, payload in rendered_docs}
 

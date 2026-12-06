@@ -3227,3 +3227,823 @@ def test_m2d2_git_baseline_exact_output_parity(tmp_path: Path):
             assert (new_out / doc_path).read_bytes() == (old_out / doc_path).read_bytes()
     finally:
         sys.modules.pop("m2d2_baseline_okf_serializer", None)
+
+
+def test_phase2_manifest_path_security_rejects_malformed_and_never_touches_disk(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    repo = tmp_path / "sec_repo"
+    _create_full_okf_demo_repo(repo)
+    snapshot = KnowledgeGraphBuilder().build(repo)
+
+    for valid_path in (
+        "repository.md",
+        "configurations/pyproject_toml__1234.md",
+        "dependencies/python_fastapi__1234.md",
+        "modules/app_calc_py__1234.md",
+        "tests/tests_test_calc_py__1234.md",
+    ):
+        assert okf_mod._validate_previous_manifest_doc_path(valid_path).as_posix() == valid_path
+
+    invalid_paths: Tuple[Any, ...] = (
+        "",
+        None,
+        123,
+        "../outside.md",
+        "modules/../secret.md",
+        "/etc/passwd",
+        "/repository.md",
+        "modules/a.md/",
+        "modules\\a.md",
+        "modules//a.md",
+        "modules/./a.md",
+        "modules\x00/a.md",
+        "extra/doc.md",
+        "modules/sub/nested.md",
+        "okf_manifest.json",
+        "modules/.hidden.md",
+        "modules/.md",
+        "configurations/file.txt",
+        "modules",
+    )
+    for bad_path in invalid_paths:
+        with pytest.raises(OKFSerializationError):
+            okf_mod._validate_previous_manifest_doc_path(bad_path)
+
+    # Create a valid export on disk, then plant an unvalidated malicious path in manifest
+    # (first in documents[], then in entity_registry) and spy on filesystem reads/opens/lstats.
+    outside_secret = tmp_path / "secret.md"
+    outside_secret.write_text("TOP SECRET\n", encoding="utf-8")
+
+    out_dir = tmp_path / "okf_sec"
+    OKFSerializer().serialize(snapshot, out_dir)
+    manifest_file = out_dir / "okf_manifest.json"
+    orig_manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
+
+    for malicious_target in ("../secret.md", "/etc/passwd", "modules/sub/nested.md", "modules\\x.md"):
+        for corrupt_kind in ("documents", "entity_registry"):
+            m_copy = json.loads(json.dumps(orig_manifest))
+            if corrupt_kind == "documents":
+                m_copy["documents"][0]["doc_path"] = malicious_target
+            else:
+                first_eid = next(iter(m_copy["entity_registry"]))
+                m_copy["entity_registry"][first_eid]["doc_path"] = malicious_target
+            manifest_file.write_text(json.dumps(m_copy, indent=2) + "\n", encoding="utf-8")
+
+            touched_paths: List[str] = []
+            orig_read_bytes = Path.read_bytes
+            orig_lstat = os.lstat
+
+            def spy_read_bytes(self: Path) -> bytes:
+                touched_paths.append(f"read_bytes:{self}")
+                return orig_read_bytes(self)
+
+            def spy_lstat(path_arg: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+                touched_paths.append(f"lstat:{path_arg}")
+                return orig_lstat(path_arg, *args, **kwargs)
+
+            monkeypatch.setattr(Path, "read_bytes", spy_read_bytes)
+            monkeypatch.setattr(os, "lstat", spy_lstat)
+
+            ver = okf_mod._verify_existing_export_for_incremental(out_dir, snapshot, validate=True)
+
+            monkeypatch.undo()
+
+            assert ver.trusted is False
+            assert ver.compatible is False
+            assert ver.is_noop is False
+            assert ver.previous_snapshot_id is None
+            assert ver.fallback_reason == "unsafe_or_corrupt_existing_tree"
+            # Only okf_manifest.json was ever read; no document path was read or lstat-probed
+            assert touched_paths == [
+                f"lstat:{out_dir}",
+                f"lstat:{manifest_file}",
+                f"read_bytes:{manifest_file}",
+            ]
+
+
+def test_phase2_verify_safe_existing_path_and_tree_reject_symlinks_and_non_regular(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    repo = tmp_path / "symlink_repo"
+    _create_full_okf_demo_repo(repo)
+    snapshot = KnowledgeGraphBuilder().build(repo)
+    out_dir = tmp_path / "okf_sym"
+    OKFSerializer().serialize(snapshot, out_dir)
+
+    external_dir = tmp_path / "external_dir"
+    external_dir.mkdir()
+    external_secret = external_dir / "external.md"
+    external_secret.write_text("# External\n", encoding="utf-8")
+
+    # 1. Symlinked Markdown file inside modules/
+    mod_files = sorted((out_dir / "modules").glob("*.md"))
+    assert mod_files
+    victim_md = mod_files[0]
+    victim_rel = victim_md.relative_to(out_dir).as_posix()
+    saved_md_bytes = victim_md.read_bytes()
+    victim_md.unlink()
+    victim_md.symlink_to(external_secret)
+
+    with pytest.raises(OKFSerializationError, match="symlink"):
+        okf_mod._verify_safe_existing_path(out_dir, victim_rel)
+
+    read_targets: List[Path] = []
+    orig_read_bytes = Path.read_bytes
+
+    def spy_read(self: Path) -> bytes:
+        read_targets.append(self)
+        return orig_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", spy_read)
+    ver_sym_file = okf_mod._verify_existing_export_for_incremental(out_dir, snapshot)
+    monkeypatch.undo()
+    assert ver_sym_file.trusted is False
+    assert ver_sym_file.previous_snapshot_id is None
+    assert ver_sym_file.fallback_reason == "unsafe_or_corrupt_existing_tree"
+    assert read_targets == [out_dir / "okf_manifest.json"]
+
+    # Restore file and test symlinked parent directory (modules -> external_dir)
+    victim_md.unlink()
+    victim_md.write_bytes(saved_md_bytes)
+    shutil.copytree(out_dir / "modules", external_dir / "modules_copy")
+    shutil.rmtree(out_dir / "modules")
+    (out_dir / "modules").symlink_to(external_dir / "modules_copy", target_is_directory=True)
+
+    with pytest.raises(OKFSerializationError, match="symlink"):
+        okf_mod._verify_safe_existing_path(out_dir, victim_rel)
+
+    ver_sym_dir = okf_mod._verify_existing_export_for_incremental(out_dir, snapshot)
+    assert ver_sym_dir.trusted is False
+    assert ver_sym_dir.previous_snapshot_id is None
+    assert ver_sym_dir.fallback_reason == "unsafe_or_corrupt_existing_tree"
+
+    # Restore directory and test unexpected subdirectory + non-regular leaf + symlinked manifest
+    (out_dir / "modules").unlink()
+    shutil.copytree(external_dir / "modules_copy", out_dir / "modules")
+    (out_dir / "modules" / "nested_sub").mkdir()
+    ver_nested = okf_mod._verify_existing_export_for_incremental(out_dir, snapshot)
+    assert ver_nested.trusted is False
+    assert ver_nested.previous_snapshot_id is None
+    assert ver_nested.fallback_reason == "unsafe_or_corrupt_existing_tree"
+    (out_dir / "modules" / "nested_sub").rmdir()
+
+    # Replace leaf .md with a directory (non-regular leaf)
+    victim_md.unlink()
+    victim_md.mkdir()
+    with pytest.raises(OKFSerializationError, match="non-regular"):
+        okf_mod._verify_safe_existing_path(out_dir, victim_rel)
+    victim_md.rmdir()
+    victim_md.write_bytes(saved_md_bytes)
+
+    # Symlinked okf_manifest.json
+    manifest_copy = external_dir / "okf_manifest.json"
+    manifest_copy.write_bytes((out_dir / "okf_manifest.json").read_bytes())
+    (out_dir / "okf_manifest.json").unlink()
+    (out_dir / "okf_manifest.json").symlink_to(manifest_copy)
+    monkeypatch.setattr(Path, "read_bytes", spy_read)
+    read_targets.clear()
+    ver_sym_manifest = okf_mod._verify_existing_export_for_incremental(out_dir, snapshot)
+    monkeypatch.undo()
+    assert ver_sym_manifest.trusted is False
+    assert ver_sym_manifest.previous_snapshot_id is None
+    assert ver_sym_manifest.fallback_reason == "unsafe_or_corrupt_existing_tree"
+    assert read_targets == []
+
+
+def test_phase2_verify_existing_export_manifest_integrity_fallback_and_noop(tmp_path: Path):
+    repo = tmp_path / "verify_repo"
+    _create_full_okf_demo_repo(repo)
+    snapshot = KnowledgeGraphBuilder().build(repo)
+    serializer = OKFSerializer()
+
+    # 1. Missing output directory
+    missing_dir = tmp_path / "does_not_exist"
+    ver = okf_mod._verify_existing_export_for_incremental(missing_dir, snapshot)
+    assert ver.trusted is False and ver.previous_snapshot_id is None
+    assert ver.fallback_reason == "missing_existing_export"
+
+    # 2. Valid matching export -> trusted, compatible, no-op
+    out_dir = tmp_path / "okf_valid"
+    serializer.serialize(snapshot, out_dir)
+    manifest_path = out_dir / "okf_manifest.json"
+    orig_manifest_text = manifest_path.read_text(encoding="utf-8")
+    orig_manifest = json.loads(orig_manifest_text)
+
+    ver_ok = okf_mod._verify_existing_export_for_incremental(out_dir, snapshot, validate=True)
+    assert ver_ok.trusted is True
+    assert ver_ok.compatible is True
+    assert ver_ok.is_noop is True
+    assert ver_ok.fallback_reason is None
+    assert ver_ok.previous_snapshot_id == snapshot.id
+    assert len(ver_ok.verified_bytes_by_path) == len(orig_manifest["documents"])
+
+    # 3. Missing manifest file
+    manifest_path.unlink()
+    ver_no_manifest = okf_mod._verify_existing_export_for_incremental(out_dir, snapshot)
+    assert ver_no_manifest.trusted is False and ver_no_manifest.previous_snapshot_id is None
+    assert ver_no_manifest.fallback_reason == "missing_manifest"
+
+    # 4. Malformed JSON & non-object JSON
+    manifest_path.write_text("{not-json", encoding="utf-8")
+    assert okf_mod._verify_existing_export_for_incremental(out_dir, snapshot).previous_snapshot_id is None
+    manifest_path.write_text("[]", encoding="utf-8")
+    assert okf_mod._verify_existing_export_for_incremental(out_dir, snapshot).previous_snapshot_id is None
+
+    # 5. Schema corruptions (missing keys, bad hashes, duplicate doc_path, bad entity_registry)
+    corrupt_mutations = [
+        lambda m: m.pop("documents"),
+        lambda m: m.__setitem__("content_fingerprint", "bad"),
+        lambda m: m["documents"][0].pop("doc_id"),
+        lambda m: m["documents"][0].__setitem__("doc_type", "unknown"),
+        lambda m: m["documents"][0].__setitem__("document_sha256", "xyz"),
+        lambda m: m["documents"][0].__setitem__("render_input_hash", "bad-hash"),
+        lambda m: m["documents"][0].__setitem__("entity_ids", []),
+        lambda m: m["documents"][1].__setitem__("doc_path", m["documents"][0]["doc_path"]),
+        lambda m: m["entity_registry"].__setitem__(
+            next(iter(m["entity_registry"])), {"doc_path": "modules/nonexistent__000000000000.md", "anchor": None}
+        ),
+        lambda m: m["entity_registry"].__setitem__(
+            next(iter(m["entity_registry"])), {"doc_path": "repository.md"}
+        ),
+    ]
+    for mutate_fn in corrupt_mutations:
+        m = json.loads(orig_manifest_text)
+        mutate_fn(m)
+        manifest_path.write_text(json.dumps(m, indent=2) + "\n", encoding="utf-8")
+        res = okf_mod._verify_existing_export_for_incremental(out_dir, snapshot)
+        assert res.trusted is False
+        assert res.previous_snapshot_id is None
+        assert res.fallback_reason == "corrupt_manifest"
+
+    manifest_path.write_text(orig_manifest_text, encoding="utf-8")
+
+    # 6. Extra unmanifested Markdown file
+    extra_md = out_dir / "modules" / "stray_extra.md"
+    extra_md.write_text("# Stray\n", encoding="utf-8")
+    ver_extra = okf_mod._verify_existing_export_for_incremental(out_dir, snapshot)
+    assert ver_extra.trusted is False and ver_extra.previous_snapshot_id is None
+    assert ver_extra.fallback_reason == "corrupt_existing_export"
+    extra_md.unlink()
+
+    # 7. Missing manifested Markdown file
+    repo_md = out_dir / "repository.md"
+    repo_md_bytes = repo_md.read_bytes()
+    repo_md.unlink()
+    ver_missing_doc = okf_mod._verify_existing_export_for_incremental(out_dir, snapshot)
+    assert ver_missing_doc.trusted is False and ver_missing_doc.previous_snapshot_id is None
+    assert ver_missing_doc.fallback_reason == "corrupt_existing_export"
+    repo_md.write_bytes(repo_md_bytes)
+
+    # 8. SHA-256 mismatch & CR bytes on disk (even if commit_sha also changed, untrusted => previous_snapshot_id=None)
+    repo_md.write_bytes(repo_md_bytes + b"\n# tampered\n")
+    diff_commit_snap = snapshot.model_copy(update={"commit_sha": "a" * 40})
+    ver_tampered = okf_mod._verify_existing_export_for_incremental(out_dir, diff_commit_snap)
+    assert ver_tampered.trusted is False
+    assert ver_tampered.previous_snapshot_id is None
+    assert ver_tampered.fallback_reason == "corrupt_existing_export"
+    repo_md.write_bytes(repo_md_bytes)
+
+    # 9. Valid legacy M2D.2/M2D.3 manifest missing render_input_hash -> trusted=True, compatible=False
+    legacy_m = json.loads(orig_manifest_text)
+    for rec in legacy_m["documents"]:
+        rec.pop("render_input_hash", None)
+    manifest_path.write_text(json.dumps(legacy_m, indent=2) + "\n", encoding="utf-8")
+    ver_legacy = okf_mod._verify_existing_export_for_incremental(out_dir, snapshot)
+    assert ver_legacy.trusted is True
+    assert ver_legacy.compatible is False
+    assert ver_legacy.is_noop is False
+    assert ver_legacy.fallback_reason == "missing_render_input_hash"
+    assert ver_legacy.previous_snapshot_id == snapshot.id
+
+    manifest_path.write_text(orig_manifest_text, encoding="utf-8")
+
+    # 10. Structural envelope incompatibilities on verified disk export -> trusted=True, previous_snapshot_id preserved
+    for field_upd in (
+        {"repository": snapshot.repository.model_copy(update={"id": "repo:different"})},
+        {"schema_version": "2.0.0"},
+        {"scanner_version": "9.9.9"},
+        {"commit_sha": "b" * 40},
+    ):
+        incompat_snap = snapshot.model_copy(update=field_upd)
+        ver_incompat = okf_mod._verify_existing_export_for_incremental(out_dir, incompat_snap)
+        assert ver_incompat.trusted is True
+        assert ver_incompat.compatible is False
+        assert ver_incompat.is_noop is False
+        assert ver_incompat.fallback_reason == "snapshot_envelope_incompatible"
+        assert ver_incompat.previous_snapshot_id == snapshot.id
+
+    # okf_version mismatch in verified on-disk manifest -> snapshot_envelope_incompatible
+    old_ver_m = json.loads(orig_manifest_text)
+    old_ver_m["okf_version"] = "0.9.0"
+    manifest_path.write_text(json.dumps(old_ver_m, indent=2) + "\n", encoding="utf-8")
+    fm_old_bytes = repo_md_bytes.replace(b'okf_version: 1.0.0', b'okf_version: 0.9.0', 1)
+    # Build matching okf_version frontmatter on all docs for valid 0.9.0 tree
+    saved_all: Dict[Path, bytes] = {}
+    for rec in old_ver_m["documents"]:
+        p = out_dir / rec["doc_path"]
+        orig_b = p.read_bytes()
+        saved_all[p] = orig_b
+        new_b = orig_b.replace(b"okf_version: 1.0.0", b"okf_version: 0.9.0", 1)
+        p.write_bytes(new_b)
+        rec["document_sha256"] = hashlib.sha256(new_b).hexdigest()
+    manifest_path.write_text(json.dumps(old_ver_m, indent=2) + "\n", encoding="utf-8")
+    ver_old_ver = okf_mod._verify_existing_export_for_incremental(out_dir, snapshot, validate=True)
+    assert ver_old_ver.trusted is True
+    assert ver_old_ver.compatible is False
+    assert ver_old_ver.fallback_reason == "snapshot_envelope_incompatible"
+    assert ver_old_ver.previous_snapshot_id == snapshot.id
+    for p, b in saved_all.items():
+        p.write_bytes(b)
+    manifest_path.write_text(orig_manifest_text, encoding="utf-8")
+
+
+def test_phase2_plan_document_updates_classifications_ordering_and_repo_rule(tmp_path: Path):
+    repo = tmp_path / "plan_repo"
+    _create_full_okf_demo_repo(repo)
+    snap_a = KnowledgeGraphBuilder().build(repo)
+    serializer = OKFSerializer()
+    res_a = serializer.render(snap_a)
+    prev_manifest = dict(res_a.manifest)
+
+    # Evolve repo: add app/new_mod.py, delete app/other.py, modify app/calc.py;
+    # keep setup.py, dependencies, app/__init__.py, app/broken.py, app_other.py semantically unchanged
+    (repo / "app" / "other.py").unlink()
+    (repo / "app" / "new_mod.py").write_text("NEW_CONST = 42\n", encoding="utf-8")
+    (repo / "app" / "calc.py").write_text(
+        "import os\n"
+        "from fastapi import FastAPI\n"
+        "import sklearn, PIL\n"
+        "import google\n"
+        "import missing_lib\n"
+        "\n"
+        "class Calculator:\n"
+        "    def add(self, a: int, b: int) -> int:\n"
+        "        return a + b + 0\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "test_calc.py").write_text(
+        "import pytest\n"
+        "from app.calc import Calculator, Calculator as CalcAlias, missing_sym\n"
+        "\n"
+        "@pytest.fixture\n"
+        "def sample_value():\n"
+        "    return 1\n"
+        "\n"
+        "def test_calculator_paths(sample_value):\n"
+        "    c = Calculator()\n"
+        "    CalcAlias()\n"
+        "    c.add(sample_value, 2)\n",
+        encoding="utf-8",
+    )
+    snap_b = KnowledgeGraphBuilder().build(repo)
+
+    state_b = serializer._prepare_render_state(snap_b)
+    inputs_b = serializer._build_all_render_inputs(
+        snap_b,
+        reg=state_b[0],
+        entity_hashes=state_b[1],
+        edges_by_source=state_b[2],
+        edges_by_target=state_b[3],
+        syms_by_mod=state_b[4],
+        resolutions_by_mod=state_b[5],
+    )
+
+    added, updated, reused, deleted = okf_mod._plan_document_updates(
+        inputs_b,
+        prev_manifest,
+        new_snapshot_id=snap_b.id,
+    )
+
+    # Shuffling prev_manifest["documents"] and new_plan_by_path order yields identical sorted output
+    shuffled_manifest = {**prev_manifest, "documents": list(reversed(prev_manifest["documents"]))}
+    shuffled_inputs = {k: inputs_b[k] for k in reversed(list(inputs_b.keys()))}
+    added_2, updated_2, reused_2, deleted_2 = okf_mod._plan_document_updates(
+        shuffled_inputs,
+        shuffled_manifest,
+        new_snapshot_id=snap_b.id,
+    )
+    assert (added_2, updated_2, reused_2, deleted_2) == (added, updated, reused, deleted)
+    assert added == sorted(added) and len(added) == 1 and added[0].startswith("modules/app_new_mod_py__")
+    assert deleted == sorted(deleted) and len(deleted) == 1 and deleted[0].startswith("modules/app_other_py__")
+    assert updated == sorted(updated) and "repository.md" in updated
+    assert any(p.startswith("modules/app_calc_py__") for p in updated)
+    assert any(p.startswith("tests/tests_test_calc_py__") for p in updated)
+    assert reused == sorted(reused) and len(reused) >= 4
+    assert any(p.startswith("configurations/") for p in reused)
+    assert any(p.startswith("dependencies/") for p in reused)
+
+    # Explicit repository.md snapshot_id exception:
+    # Identical semantic inputs / render_input_hash across ALL docs, ONLY snapshot_id changes ->
+    # repository.md MUST be in updated (never reused), while all other docs stay in reused.
+    state_a = serializer._prepare_render_state(snap_a)
+    inputs_a = serializer._build_all_render_inputs(
+        snap_a,
+        reg=state_a[0],
+        entity_hashes=state_a[1],
+        edges_by_source=state_a[2],
+        edges_by_target=state_a[3],
+        syms_by_mod=state_a[4],
+        resolutions_by_mod=state_a[5],
+    )
+    a_other_docs, u_other_docs, r_other_docs, d_other_docs = okf_mod._plan_document_updates(
+        inputs_a,
+        prev_manifest,
+        new_snapshot_id="snap:new-snapshot-id-only",
+    )
+    assert a_other_docs == []
+    assert d_other_docs == []
+    assert u_other_docs == ["repository.md"]
+    assert r_other_docs == sorted(p for p in inputs_a if p != "repository.md")
+
+    # Same snapshot_id (e.g., content_fingerprint-only shift): all docs including repository.md can be reused
+    a_same, u_same, r_same, d_same = okf_mod._plan_document_updates(
+        inputs_a,
+        prev_manifest,
+        new_snapshot_id=snap_a.id,
+    )
+    assert (a_same, u_same, d_same) == ([], [], [])
+    assert r_same == sorted(inputs_a.keys())
+
+
+def test_phase2_envelope_refresh_security_edge_cases_fallback_and_byte_parity(tmp_path: Path):
+    repo = tmp_path / "refresh_repo"
+    _create_full_okf_demo_repo(repo)
+    snap_a = KnowledgeGraphBuilder().build(repo)
+    serializer = OKFSerializer()
+    res_a = serializer.render(snap_a)
+
+    # 1. Craft tricky valid document containing Unicode, quoted scalars, comments on non-envelope line,
+    #    nested snapshot_id inside metadata, '---' horizontal rule in body, fenced '---', and trailing blank lines.
+    old_sid = "snap:old:value"
+    old_fp = "a" * 64
+    new_sid = "snap:über-🚀:quoted # colon"
+    new_fp = "b" * 64
+    tricky_doc = (
+        "---\n"
+        "okf_version: 1.0.0\n"
+        'doc_id: "doc:repo:modules/x.md"\n'
+        "doc_type: module\n"
+        f"snapshot_id: {old_sid}\n"
+        "# preserved YAML comment\n"
+        "repo_id: repo:local:1\n"
+        f"content_fingerprint: '{old_fp}'\n"
+        "metadata:\n"
+        "  snapshot_id: nested-must-stay-untouched\n"
+        '  note: "café: #ok"\n'
+        "---\n"
+        "\n"
+        "# Heading über\n"
+        "\n"
+        "---\n"
+        "\n"
+        "```markdown\n"
+        "---\n"
+        "```\n"
+        "\n\n"
+    ).encode("utf-8")
+
+    refreshed_tricky = okf_mod._refresh_reused_document_envelope(
+        tricky_doc,
+        snapshot_id=new_sid,
+        content_fingerprint=new_fp,
+    )
+    refreshed_text = refreshed_tricky.decode("utf-8")
+    fm_tricky, body_tricky = _parse_frontmatter(refreshed_text)
+    assert fm_tricky["snapshot_id"] == new_sid
+    assert fm_tricky["content_fingerprint"] == new_fp
+    assert fm_tricky["metadata"]["snapshot_id"] == "nested-must-stay-untouched"
+    assert fm_tricky["metadata"]["note"] == "café: #ok"
+    assert "# preserved YAML comment\n" in refreshed_text
+    assert body_tricky == (
+        "\n# Heading über\n\n---\n\n```markdown\n---\n```\n\n\n"
+    )
+
+    # 2. Unsafe / malformed / duplicate YAML cases must raise OKFSerializationError
+    base_sample_path = next(p for p in res_a.rendered_files if p.startswith("modules/"))
+    base_bytes = res_a.rendered_files[base_sample_path]
+    base_text = base_bytes.decode("utf-8")
+
+    unsafe_variants = [
+        # Duplicate top-level key
+        base_text.replace("doc_type: module\n", "doc_type: module\ndoc_type: module\n", 1),
+        # Duplicate nested key
+        base_text.replace("  category: FACT\n", "  category: FACT\n  category: FACT\n", 1),
+        # Malformed YAML
+        base_text.replace("doc_type: module\n", "doc_type: [unclosed\n", 1),
+        # CRLF bytes
+        base_text.replace("\n", "\r\n"),
+        # Missing closing frontmatter delimiter
+        "---\nsnapshot_id: a\ncontent_fingerprint: " + ("c" * 64) + "\n# body\n",
+        # Block scalar snapshot_id
+        base_text.replace(f"snapshot_id: {snap_a.id}\n", "snapshot_id: |\n  snap1\n", 1),
+        # Trailing inline comment on snapshot_id line
+        base_text.replace(f"snapshot_id: {snap_a.id}\n", f"snapshot_id: {snap_a.id}  # comment\n", 1),
+        # Non-string YAML tag (null)
+        base_text.replace(f"snapshot_id: {snap_a.id}\n", "snapshot_id: null\n", 1),
+        # YAML anchor on envelope value
+        base_text.replace(f"snapshot_id: {snap_a.id}\n", f"snapshot_id: &env {snap_a.id}\n", 1),
+        # Multi-line quoted value
+        base_text.replace(f'snapshot_id: {snap_a.id}\n', 'snapshot_id: "part1\n  part2"\n', 1),
+        # Missing snapshot_id at depth 0 (only nested)
+        base_text.replace(f"snapshot_id: {snap_a.id}\n", "", 1),
+    ]
+    for bad_variant in unsafe_variants:
+        with pytest.raises(OKFSerializationError):
+            okf_mod._refresh_reused_document_envelope(
+                bad_variant.encode("utf-8"),
+                snapshot_id="snap:target",
+                content_fingerprint="d" * 64,
+            )
+
+    # 3. Single-document fallback when parity cannot be guaranteed, even with allow_fallback=False
+    state_a = serializer._prepare_render_state(snap_a)
+    inputs_a = serializer._build_all_render_inputs(
+        snap_a,
+        reg=state_a[0],
+        entity_hashes=state_a[1],
+        edges_by_source=state_a[2],
+        edges_by_target=state_a[3],
+        syms_by_mod=state_a[4],
+        resolutions_by_mod=state_a[5],
+    )
+    sample_inputs = inputs_a[base_sample_path]
+    expected_rec, expected_bytes = serializer._render_doc_from_inputs(
+        sample_inputs,
+        snapshot_id="snap:dirty-fallback",
+        content_fingerprint="e" * 64,
+    )
+    corrupt_reused_bytes = base_text.replace(
+        f"snapshot_id: {snap_a.id}\n",
+        f"snapshot_id: {snap_a.id}  # inline comment blocks safe splice\n",
+        1,
+    ).encode("utf-8")
+    fb_rec, fb_bytes, used_fallback = serializer._refresh_reused_document_or_fallback(
+        sample_inputs,
+        existing_bytes=corrupt_reused_bytes,
+        snapshot_id="snap:dirty-fallback",
+        content_fingerprint="e" * 64,
+        allow_fallback=False,
+    )
+    assert used_fallback is True
+    assert fb_bytes == expected_bytes
+    assert fb_rec == expected_rec
+
+    # 4. End-to-end Phase 2 byte-for-byte parity across a real partial snapshot update (snap_a -> snap_b),
+    #    including forced re-render of repository.md when snapshot_id changes + envelope refresh of reused docs.
+    (repo / "app" / "calc.py").write_text(
+        (repo / "app" / "calc.py").read_text(encoding="utf-8") + "\nEXTRA = 1\n",
+        encoding="utf-8",
+    )
+    snap_b = KnowledgeGraphBuilder().build(repo)
+    assert snap_b.id != snap_a.id
+    full_res_b = serializer.render(snap_b)
+
+    out_a = tmp_path / "phase2_out_a"
+    serializer.serialize(snap_a, out_a)
+    ver_a = okf_mod._verify_existing_export_for_incremental(out_a, snap_b, validate=True)
+    assert ver_a.trusted is True and ver_a.compatible is True and ver_a.is_noop is False
+
+    state_b = serializer._prepare_render_state(snap_b)
+    inputs_b = serializer._build_all_render_inputs(
+        snap_b,
+        reg=state_b[0],
+        entity_hashes=state_b[1],
+        edges_by_source=state_b[2],
+        edges_by_target=state_b[3],
+        syms_by_mod=state_b[4],
+        resolutions_by_mod=state_b[5],
+    )
+    added, updated, reused, deleted = okf_mod._plan_document_updates(
+        inputs_b,
+        ver_a.prev_manifest,
+        new_snapshot_id=snap_b.id,
+    )
+    assert "repository.md" in updated
+    assert reused
+
+    assembled_bytes: Dict[str, bytes] = {}
+    for p in [*added, *updated]:
+        _, doc_bytes = serializer._render_doc_from_inputs(
+            inputs_b[p],
+            snapshot_id=snap_b.id,
+            content_fingerprint=snap_b.content_fingerprint,
+        )
+        assembled_bytes[p] = doc_bytes
+    for p in reused:
+        _, doc_bytes, fell_back = serializer._refresh_reused_document_or_fallback(
+            inputs_b[p],
+            existing_bytes=ver_a.verified_bytes_by_path[p],
+            snapshot_id=snap_b.id,
+            content_fingerprint=snap_b.content_fingerprint,
+            allow_fallback=False,
+        )
+        assert fell_back is False
+        assembled_bytes[p] = doc_bytes
+
+    expected_md_paths_b = {p for p in full_res_b.rendered_files if p != "okf_manifest.json"}
+    assert set(assembled_bytes.keys()) == expected_md_paths_b
+    for doc_path in sorted(expected_md_paths_b):
+        assert assembled_bytes[doc_path] == full_res_b.rendered_files[doc_path], (
+            f"Phase 2 incremental/refresh parity mismatch for '{doc_path}'"
+        )
+
+    # Confirm default OKFSerializer.serialize() remains unchanged full-export M2D.3 behavior
+    out_full_b = tmp_path / "phase2_out_full_b"
+    full_disk_res = serializer.serialize(snap_b, out_full_b)
+    assert not hasattr(full_disk_res, "incremental_report")
+    assert not hasattr(serializer, "serialize_incremental")
+    for doc_path in sorted(expected_md_paths_b):
+        assert (out_full_b / doc_path).read_bytes() == full_res_b.rendered_files[doc_path]
+
+
+@pytest.mark.parametrize("validate_flag", [True, False])
+def test_phase2_manifest_duplicate_json_keys_and_structural_invariants(
+    tmp_path: Path,
+    validate_flag: bool,
+):
+    repo = tmp_path / "strict_manifest_repo"
+    _create_full_okf_demo_repo(repo)
+    snapshot = KnowledgeGraphBuilder().build(repo)
+    out_dir = tmp_path / "okf_strict"
+    OKFSerializer().serialize(snapshot, out_dir)
+
+    manifest_path = out_dir / "okf_manifest.json"
+    orig_text = manifest_path.read_text(encoding="utf-8")
+    orig_manifest = json.loads(orig_text)
+
+    def _assert_rejected_untrusted(raw_json_text: str) -> None:
+        manifest_path.write_text(raw_json_text, encoding="utf-8")
+        ver = okf_mod._verify_existing_export_for_incremental(
+            out_dir, snapshot, validate=validate_flag
+        )
+        assert ver.trusted is False
+        assert ver.compatible is False
+        assert ver.is_noop is False
+        assert ver.previous_snapshot_id is None
+        assert ver.fallback_reason == "corrupt_manifest"
+
+    # 1. Duplicate top-level JSON keys (both identical and differing values)
+    dup_top_text = orig_text.replace(
+        f'  "snapshot_id": "{snapshot.id}",',
+        f'  "snapshot_id": "{snapshot.id}",\n  "snapshot_id": "snap:duplicate",',
+        1,
+    )
+    assert dup_top_text != orig_text
+    _assert_rejected_untrusted(dup_top_text)
+
+    # 2. Duplicate nested keys inside documents[]
+    first_doc_id = orig_manifest["documents"][0]["doc_id"]
+    dup_doc_text = orig_text.replace(
+        f'      "doc_id": "{first_doc_id}",',
+        f'      "doc_id": "{first_doc_id}",\n      "doc_id": "doc:override",',
+        1,
+    )
+    assert dup_doc_text != orig_text
+    _assert_rejected_untrusted(dup_doc_text)
+
+    # 3. Duplicate keys in entity_registry (both at entity_registry level and inside an entry object)
+    first_eid = next(iter(orig_manifest["entity_registry"]))
+    first_loc = orig_manifest["entity_registry"][first_eid]
+    dup_reg_key_text = orig_text.replace(
+        f'    "{first_eid}": {{',
+        f'    "{first_eid}": {{"doc_path": "repository.md", "anchor": null}},\n    "{first_eid}": {{',
+        1,
+    )
+    assert dup_reg_key_text != orig_text
+    _assert_rejected_untrusted(dup_reg_key_text)
+
+    dup_reg_inner_text = orig_text.replace(
+        f'      "doc_path": "{first_loc["doc_path"]}",',
+        f'      "doc_path": "{first_loc["doc_path"]}",\n      "doc_path": "repository.md",',
+        1,
+    )
+    assert dup_reg_inner_text != orig_text
+    _assert_rejected_untrusted(dup_reg_inner_text)
+
+    # 4. Duplicate doc_id across distinct document records
+    dup_doc_id_m = json.loads(orig_text)
+    dup_doc_id_m["documents"][1]["doc_id"] = dup_doc_id_m["documents"][0]["doc_id"]
+    _assert_rejected_untrusted(json.dumps(dup_doc_id_m, indent=2) + "\n")
+
+    # 5. Missing repository document
+    no_repo_m = json.loads(orig_text)
+    no_repo_m["documents"] = [
+        rec for rec in no_repo_m["documents"] if rec["doc_type"] != "repository"
+    ]
+    no_repo_m["entity_registry"] = {
+        eid: loc
+        for eid, loc in no_repo_m["entity_registry"].items()
+        if loc["doc_path"] != "repository.md"
+    }
+    _assert_rejected_untrusted(json.dumps(no_repo_m, indent=2) + "\n")
+
+    # 6. Multiple repository documents (even with unique doc_ids and repository.md vs modules/ copy)
+    multi_repo_m = json.loads(orig_text)
+    second_repo_idx = next(
+        i for i, rec in enumerate(multi_repo_m["documents"]) if rec["doc_path"].startswith("modules/")
+    )
+    multi_repo_m["documents"][second_repo_idx]["doc_type"] = "repository"
+    _assert_rejected_untrusted(json.dumps(multi_repo_m, indent=2) + "\n")
+
+    # Even if two entries claim doc_type='repository' and doc_path='repository.md'
+    two_repo_same_path_m = json.loads(orig_text)
+    repo_rec = next(rec for rec in two_repo_same_path_m["documents"] if rec["doc_type"] == "repository")
+    repo_copy = {**repo_rec, "doc_id": f"{repo_rec['doc_id']}:second"}
+    two_repo_same_path_m["documents"].append(repo_copy)
+    _assert_rejected_untrusted(json.dumps(two_repo_same_path_m, indent=2) + "\n")
+
+    # 7. Mismatched doc_type <-> doc_path combinations (preserving repository uniqueness when needed)
+    def _idx_by_type(docs: List[Dict[str, Any]], dtype: str) -> int:
+        return next(i for i, r in enumerate(docs) if r["doc_type"] == dtype)
+
+    repo_idx = _idx_by_type(orig_manifest["documents"], "repository")
+    cfg_idx = _idx_by_type(orig_manifest["documents"], "configuration")
+    dep_idx = _idx_by_type(orig_manifest["documents"], "dependency")
+    mod_idx = _idx_by_type(orig_manifest["documents"], "module")
+    test_idx = _idx_by_type(orig_manifest["documents"], "test_module")
+
+    # Swap repo to module path (keeping single repository doc -> fails repository.md requirement)
+    swap_repo_mod = json.loads(orig_text)
+    swap_repo_mod["documents"][repo_idx]["doc_type"] = "module"
+    swap_repo_mod["documents"][mod_idx]["doc_type"] = "repository"
+    _assert_rejected_untrusted(json.dumps(swap_repo_mod, indent=2) + "\n")
+
+    for target_idx, wrong_type in (
+        (cfg_idx, "dependency"),
+        (cfg_idx, "module"),
+        (dep_idx, "configuration"),
+        (dep_idx, "test_module"),
+        (mod_idx, "test_module"),
+        (mod_idx, "configuration"),
+        (test_idx, "module"),
+        (test_idx, "dependency"),
+    ):
+        mismatch_m = json.loads(orig_text)
+        mismatch_m["documents"][target_idx]["doc_type"] = wrong_type
+        _assert_rejected_untrusted(json.dumps(mismatch_m, indent=2) + "\n")
+
+
+@pytest.mark.parametrize("validate_flag", [True, False])
+@pytest.mark.parametrize(
+    "malformed_doc_type",
+    [
+        [],
+        {},
+        {"type": "module"},
+        123,
+        None,
+    ],
+)
+def test_phase2_manifest_malformed_non_string_doc_type_rejected(
+    tmp_path: Path,
+    validate_flag: bool,
+    malformed_doc_type: Any,
+):
+    repo = tmp_path / "bad_doctype_repo"
+    _create_full_okf_demo_repo(repo)
+    snapshot = KnowledgeGraphBuilder().build(repo)
+    out_dir = tmp_path / "okf_bad_doctype"
+    OKFSerializer().serialize(snapshot, out_dir)
+
+    manifest_path = out_dir / "okf_manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["documents"][0]["doc_type"] = malformed_doc_type
+    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+
+    ver = okf_mod._verify_existing_export_for_incremental(
+        out_dir, snapshot, validate=validate_flag
+    )
+    assert ver.trusted is False
+    assert ver.compatible is False
+    assert ver.is_noop is False
+    assert ver.previous_snapshot_id is None
+    assert ver.fallback_reason == "corrupt_manifest"
+
+
+@pytest.mark.parametrize("validate_flag", [True, False])
+def test_phase2_manifest_excessively_nested_json_recursion_error_rejected(
+    tmp_path: Path,
+    validate_flag: bool,
+):
+    repo = tmp_path / "deep_json_repo"
+    _create_full_okf_demo_repo(repo)
+    snapshot = KnowledgeGraphBuilder().build(repo)
+    out_dir = tmp_path / "okf_deep_json"
+    OKFSerializer().serialize(snapshot, out_dir)
+
+    # Construct a deeply nested JSON object exceeding CPython's JSON decoder recursion limit
+    depth = max(10000, sys.getrecursionlimit() * 10)
+    deep_payload = ('{"a":' * depth) + "1" + ("}" * depth)
+    (out_dir / "okf_manifest.json").write_text(deep_payload, encoding="utf-8")
+
+    ver = okf_mod._verify_existing_export_for_incremental(
+        out_dir, snapshot, validate=validate_flag
+    )
+    assert ver.trusted is False
+    assert ver.compatible is False
+    assert ver.is_noop is False
+    assert ver.previous_snapshot_id is None
+    assert ver.fallback_reason == "corrupt_manifest"
