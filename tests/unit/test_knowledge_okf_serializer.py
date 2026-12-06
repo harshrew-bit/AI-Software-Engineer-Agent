@@ -26,9 +26,12 @@ from app.knowledge.hashing import fact_hash, import_observation_hash, inference_
 from app.knowledge.ids import make_edge_id
 from app.knowledge.okf_serializer import (
     OKF_VERSION,
+    OKFExportResult,
+    OKFIncrementalReport,
     OKFSerializationError,
     OKFSerializer,
     OKFValidationError,
+    OKFValidationReport,
     _allocate_anchor,
     _allocate_doc_path,
     _artifact_prefix_for_target,
@@ -3853,8 +3856,8 @@ def test_phase2_envelope_refresh_security_edge_cases_fallback_and_byte_parity(tm
     # Confirm default OKFSerializer.serialize() remains unchanged full-export M2D.3 behavior
     out_full_b = tmp_path / "phase2_out_full_b"
     full_disk_res = serializer.serialize(snap_b, out_full_b)
-    assert not hasattr(full_disk_res, "incremental_report")
-    assert not hasattr(serializer, "serialize_incremental")
+    assert full_disk_res.incremental_report is None
+    assert hasattr(serializer, "serialize_incremental")
     for doc_path in sorted(expected_md_paths_b):
         assert (out_full_b / doc_path).read_bytes() == full_res_b.rendered_files[doc_path]
 
@@ -4047,3 +4050,622 @@ def test_phase2_manifest_excessively_nested_json_recursion_error_rejected(
     assert ver.is_noop is False
     assert ver.previous_snapshot_id is None
     assert ver.fallback_reason == "corrupt_manifest"
+
+
+def test_phase3_default_serialize_compat_and_allow_fallback_flag_validation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    assert "OKFIncrementalReport" in okf_mod.__all__
+
+    repo = tmp_path / "p3_compat_repo"
+    _create_full_okf_demo_repo(repo)
+    snapshot = KnowledgeGraphBuilder().build(repo)
+    serializer = OKFSerializer()
+
+    out_dir = tmp_path / "okf_compat"
+    res = serializer.serialize(snapshot, out_dir)
+    assert res.incremental_report is None
+    assert res.validation.status == "validated"
+    assert res.validation.is_valid is True
+    assert res.validation.checked_documents == len(res.documents)
+
+    # incremental=False with allow_fallback=False must raise ValueError before rendering, locking, or disk I/O
+    target_err_dir = tmp_path / "okf_never_touched"
+    render_called = False
+
+    def spy_render(*args: Any, **kwargs: Any) -> Any:
+        nonlocal render_called
+        render_called = True
+        raise AssertionError("render() must not be called when flag combination is invalid")
+
+    monkeypatch.setattr(serializer, "render", spy_render)
+    with pytest.raises(ValueError, match="allow_fallback=False is only valid when incremental=True"):
+        serializer.serialize(snapshot, target_err_dir, incremental=False, allow_fallback=False)
+    monkeypatch.undo()
+    assert render_called is False
+    assert not target_err_dir.exists()
+
+
+def test_phase3_incremental_fallbacks_untrusted_and_incompatible_envelopes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    repo = tmp_path / "p3_fallback_repo"
+    _create_full_okf_demo_repo(repo)
+    snap_a = KnowledgeGraphBuilder().build(repo)
+    serializer = OKFSerializer()
+
+    # 1. Missing output_dir: allow_fallback=False raises without creating target; allow_fallback=True runs full fallback
+    fresh_dir = tmp_path / "fresh_inc"
+    with pytest.raises(OKFSerializationError, match="missing_existing_export"):
+        serializer.serialize_incremental(snap_a, fresh_dir, allow_fallback=False)
+    assert not fresh_dir.exists()
+
+    init_res = serializer.serialize_incremental(snap_a, fresh_dir, allow_fallback=True)
+    assert init_res.validation.status == "validated" and init_res.validation.is_valid is True
+    assert init_res.incremental_report == OKFIncrementalReport(
+        mode_requested="incremental",
+        mode_executed="full",
+        fallback_reason="missing_existing_export",
+        added_doc_paths=tuple(sorted(rec.doc_path for rec in init_res.documents)),
+        updated_doc_paths=(),
+        reused_doc_paths=(),
+        deleted_doc_paths=(),
+        previous_snapshot_id=None,
+        target_snapshot_id=snap_a.id,
+    )
+
+    manifest_path = fresh_dir / "okf_manifest.json"
+    orig_manifest_bytes = manifest_path.read_bytes()
+    orig_manifest_text = orig_manifest_bytes.decode("utf-8")
+
+    # 2. Untrusted manifest (traversal doc_path): malicious path never read, previous_snapshot_id=None
+    malicious_path = "../outside_p3.md"
+    outside_p3 = tmp_path / "outside_p3.md"
+    outside_p3.write_text("DO NOT OPEN\n", encoding="utf-8")
+    bad_manifest = json.loads(orig_manifest_text)
+    bad_manifest["documents"][0]["doc_path"] = malicious_path
+    manifest_path.write_text(json.dumps(bad_manifest, indent=2) + "\n", encoding="utf-8")
+
+    opened_outside = False
+    orig_read_bytes = Path.read_bytes
+
+    def spy_read(self: Path) -> bytes:
+        nonlocal opened_outside
+        if self.name == "outside_p3.md":
+            opened_outside = True
+        return orig_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", spy_read)
+    with pytest.raises(OKFSerializationError, match="unsafe_or_corrupt_existing_tree"):
+        serializer.serialize_incremental(snap_a, fresh_dir, allow_fallback=False)
+    res_untrusted = serializer.serialize_incremental(snap_a, fresh_dir, allow_fallback=True)
+    monkeypatch.undo()
+    assert opened_outside is False
+    assert outside_p3.read_text(encoding="utf-8") == "DO NOT OPEN\n"
+    assert res_untrusted.incremental_report is not None
+    assert res_untrusted.incremental_report.mode_executed == "full"
+    assert res_untrusted.incremental_report.fallback_reason == "unsafe_or_corrupt_existing_tree"
+    assert res_untrusted.incremental_report.previous_snapshot_id is None
+
+    # 3. Duplicate JSON keys in manifest -> corrupt_manifest fallback with previous_snapshot_id=None
+    cur_text = manifest_path.read_text(encoding="utf-8")
+    dup_text = cur_text.replace(
+        f'  "snapshot_id": "{snap_a.id}",',
+        f'  "snapshot_id": "{snap_a.id}",\n  "snapshot_id": "snap:dup",',
+        1,
+    )
+    manifest_path.write_text(dup_text, encoding="utf-8")
+    res_dup = serializer.serialize_incremental(snap_a, fresh_dir, allow_fallback=True)
+    assert res_dup.incremental_report is not None
+    assert res_dup.incremental_report.mode_executed == "full"
+    assert res_dup.incremental_report.fallback_reason == "corrupt_manifest"
+    assert res_dup.incremental_report.previous_snapshot_id is None
+
+    # 4. Verified symlinked .md -> unsafe_or_corrupt_existing_tree, previous_snapshot_id=None, target untouched
+    ext_secret = tmp_path / "ext_target.md"
+    ext_secret.write_text("EXTERNAL SYMLINK TARGET\n", encoding="utf-8")
+    mod_file = sorted((fresh_dir / "modules").glob("*.md"))[0]
+    mod_file.unlink()
+    mod_file.symlink_to(ext_secret)
+    with pytest.raises(OKFSerializationError, match="unsafe_or_corrupt_existing_tree"):
+        serializer.serialize_incremental(snap_a, fresh_dir, allow_fallback=False)
+    res_sym = serializer.serialize_incremental(snap_a, fresh_dir, allow_fallback=True)
+    assert ext_secret.read_text(encoding="utf-8") == "EXTERNAL SYMLINK TARGET\n"
+    assert res_sym.incremental_report is not None
+    assert res_sym.incremental_report.previous_snapshot_id is None
+    assert res_sym.incremental_report.fallback_reason == "unsafe_or_corrupt_existing_tree"
+
+    # 5. Verified legacy M2D.2/M2D.3 manifest missing render_input_hash -> previous_snapshot_id preserved
+    legacy_m = json.loads(manifest_path.read_text(encoding="utf-8"))
+    for rec in legacy_m["documents"]:
+        rec.pop("render_input_hash", None)
+    manifest_path.write_text(json.dumps(legacy_m, indent=2) + "\n", encoding="utf-8")
+    with pytest.raises(OKFSerializationError, match="missing_render_input_hash"):
+        serializer.serialize_incremental(snap_a, fresh_dir, allow_fallback=False)
+    res_legacy = serializer.serialize_incremental(snap_a, fresh_dir, allow_fallback=True)
+    assert res_legacy.incremental_report is not None
+    assert res_legacy.incremental_report.mode_executed == "full"
+    assert res_legacy.incremental_report.fallback_reason == "missing_render_input_hash"
+    assert res_legacy.incremental_report.previous_snapshot_id == snap_a.id
+    assert res_legacy.incremental_report.updated_doc_paths == tuple(
+        sorted(rec.doc_path for rec in res_legacy.documents)
+    )
+    assert res_legacy.incremental_report.added_doc_paths == ()
+    assert res_legacy.incremental_report.reused_doc_paths == ()
+    assert res_legacy.incremental_report.deleted_doc_paths == ()
+
+    # 6. Verified incompatible envelope (e.g. scanner_version change + added/deleted docs)
+    incompat_snap = snap_a.model_copy(
+        update={
+            "scanner_version": "0.2.0",
+            "id": snap_a.id.replace(":0.1.0", ":0.2.0"),
+        }
+    )
+    # Remove one module in incompat_snap so deleted/updated sets differ too
+    with pytest.raises(OKFSerializationError, match="snapshot_envelope_incompatible"):
+        serializer.serialize_incremental(incompat_snap, fresh_dir, validate=False, allow_fallback=False)
+    res_incompat = serializer.serialize_incremental(
+        incompat_snap, fresh_dir, validate=False, allow_fallback=True
+    )
+    assert res_incompat.validation.status == "validated" and res_incompat.validation.is_valid is True
+    assert res_incompat.incremental_report is not None
+    assert res_incompat.incremental_report.mode_executed == "full"
+    assert res_incompat.incremental_report.fallback_reason == "snapshot_envelope_incompatible"
+    assert res_incompat.incremental_report.previous_snapshot_id == snap_a.id
+
+
+def test_phase3_incremental_noop_validation_status_and_exclusive_ownership(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    repo = tmp_path / "p3_noop_repo"
+    _create_full_okf_demo_repo(repo)
+    snap_a = KnowledgeGraphBuilder().build(repo)
+    serializer = OKFSerializer()
+
+    out_dir = tmp_path / "okf_noop"
+    sibling_file = tmp_path / "unrelated_sibling.txt"
+    sibling_file.write_text("keep me\n", encoding="utf-8")
+
+    initial = serializer.serialize(snap_a, out_dir)
+    assert initial.incremental_report is None
+
+    # Plant an unrelated non-Markdown file inside exclusive OKF output_dir
+    stray_non_md = out_dir / "notes.txt"
+    stray_non_md.write_text("stray non-md\n", encoding="utf-8")
+
+    repo_md = out_dir / "repository.md"
+    manifest_file = out_dir / "okf_manifest.json"
+    orig_repo_stat = repo_md.stat()
+    orig_man_stat = manifest_file.stat()
+
+    replace_calls: List[Tuple[Path, Path]] = []
+    orig_replace = okf_mod.os.replace
+
+    def spy_replace(src: Any, dst: Any) -> None:
+        replace_calls.append((Path(src), Path(dst)))
+        orig_replace(src, dst)
+
+    monkeypatch.setattr(okf_mod.os, "replace", spy_replace)
+
+    # 1. no_op with validate=True
+    noop_val = serializer.serialize_incremental(snap_a, out_dir, validate=True)
+    assert replace_calls == []
+    assert repo_md.stat().st_ino == orig_repo_stat.st_ino
+    assert repo_md.stat().st_mtime_ns == orig_repo_stat.st_mtime_ns
+    assert manifest_file.stat().st_ino == orig_man_stat.st_ino
+    assert stray_non_md.exists()
+    assert noop_val.validation.status == "validated"
+    assert noop_val.validation.is_valid is True
+    assert noop_val.validation.checked_documents == len(initial.documents)
+    assert noop_val.rendered_files == initial.rendered_files
+    assert noop_val.incremental_report == OKFIncrementalReport(
+        mode_requested="incremental",
+        mode_executed="no_op",
+        fallback_reason=None,
+        added_doc_paths=(),
+        updated_doc_paths=(),
+        reused_doc_paths=tuple(sorted(rec.doc_path for rec in initial.documents)),
+        deleted_doc_paths=(),
+        previous_snapshot_id=snap_a.id,
+        target_snapshot_id=snap_a.id,
+    )
+
+    # 2. no_op with validate=False must NOT call _validate_rendered_bundle or yaml.safe_load,
+    #    must stay no_op, and must honestly report validation status="skipped" with is_valid=False
+    bundle_val_calls = 0
+    yaml_load_calls = 0
+    orig_validate_bundle = okf_mod._validate_rendered_bundle
+    orig_safe_load = yaml.safe_load
+
+    def spy_bundle(*args: Any, **kwargs: Any) -> OKFValidationReport:
+        nonlocal bundle_val_calls
+        bundle_val_calls += 1
+        return orig_validate_bundle(*args, **kwargs)
+
+    def spy_yaml_load(*args: Any, **kwargs: Any) -> Any:
+        nonlocal yaml_load_calls
+        yaml_load_calls += 1
+        return orig_safe_load(*args, **kwargs)
+
+    monkeypatch.setattr(okf_mod, "_validate_rendered_bundle", spy_bundle)
+    monkeypatch.setattr(okf_mod.yaml, "safe_load", spy_yaml_load)
+
+    noop_skip = serializer.serialize_incremental(snap_a, out_dir, validate=False)
+    monkeypatch.undo()
+
+    assert bundle_val_calls == 0
+    assert yaml_load_calls == 0
+    assert replace_calls == []
+    assert repo_md.stat().st_ino == orig_repo_stat.st_ino
+    assert stray_non_md.exists()
+    assert noop_skip.validation == OKFValidationReport(
+        is_valid=False,
+        errors=(),
+        checked_documents=0,
+        checked_links=0,
+        status="skipped",
+    )
+    # Distinct from an executed failure: status="validated", is_valid=False, non-empty errors
+    failed_rep = OKFValidationReport(False, ("sample error",), 1, 0)
+    assert failed_rep.status == "validated" and failed_rep.is_valid is False
+    assert noop_skip.incremental_report == noop_val.incremental_report
+    assert noop_skip.rendered_files == initial.rendered_files
+
+    # 3. Subsequent non-no_op incremental swap removes unrelated non-Markdown stray files
+    #    while preserving sibling files in output_dir.parent
+    (repo / "app" / "calc.py").write_text(
+        (repo / "app" / "calc.py").read_text(encoding="utf-8") + "\nNEW_FLAG = True\n",
+        encoding="utf-8",
+    )
+    snap_b = KnowledgeGraphBuilder().build(repo)
+    inc_b = serializer.serialize_incremental(snap_b, out_dir)
+    assert inc_b.incremental_report is not None
+    assert inc_b.incremental_report.mode_executed == "incremental"
+    assert not stray_non_md.exists()
+    assert sibling_file.read_text(encoding="utf-8") == "keep me\n"
+
+
+def test_phase3_incremental_partial_updates_repo_rule_per_doc_fallback_and_parity(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    repo = tmp_path / "p3_inc_repo"
+    _create_full_okf_demo_repo(repo)
+    snap_a = KnowledgeGraphBuilder().build(repo)
+    serializer = OKFSerializer()
+
+    out_dir = tmp_path / "okf_inc"
+    serializer.serialize(snap_a, out_dir)
+
+    # 1. Evolve repo: add app/added_mod.py, remove app/other.py, modify app/calc.py & tests/test_calc.py
+    (repo / "app" / "other.py").unlink()
+    (repo / "app" / "added_mod.py").write_text("ADDED_VAL = 99\n", encoding="utf-8")
+    (repo / "app" / "calc.py").write_text(
+        "import os\n"
+        "from fastapi import FastAPI\n"
+        "import sklearn, PIL\n"
+        "import google\n"
+        "import missing_lib\n"
+        "\n"
+        "class Calculator:\n"
+        "    def add(self, a: int, b: int) -> int:\n"
+        "        return a + b + 0\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "test_calc.py").write_text(
+        "import pytest\n"
+        "from app.calc import Calculator, Calculator as CalcAlias, missing_sym\n"
+        "\n"
+        "@pytest.fixture\n"
+        "def sample_value():\n"
+        "    return 1\n"
+        "\n"
+        "def test_calculator_paths(sample_value):\n"
+        "    c = Calculator()\n"
+        "    CalcAlias()\n"
+        "    c.add(sample_value, 2)\n",
+        encoding="utf-8",
+    )
+    snap_b = KnowledgeGraphBuilder().build(repo)
+
+    rendered_paths_spy: List[str] = []
+    orig_render_from_inputs = serializer._render_doc_from_inputs
+
+    def spy_render_from_inputs(
+        inputs: Any, *, snapshot_id: str, content_fingerprint: str
+    ) -> Any:
+        rendered_paths_spy.append(inputs.doc_path)
+        return orig_render_from_inputs(
+            inputs, snapshot_id=snapshot_id, content_fingerprint=content_fingerprint
+        )
+
+    monkeypatch.setattr(serializer, "_render_doc_from_inputs", spy_render_from_inputs)
+    inc_res_b = serializer.serialize_incremental(snap_b, out_dir, allow_fallback=False)
+    monkeypatch.undo()
+
+    rep_b = inc_res_b.incremental_report
+    assert rep_b is not None
+    assert rep_b.mode_requested == "incremental"
+    assert rep_b.mode_executed == "incremental"
+    assert rep_b.fallback_reason is None
+    assert rep_b.previous_snapshot_id == snap_a.id
+    assert rep_b.target_snapshot_id == snap_b.id
+    assert len(rep_b.added_doc_paths) == 1 and rep_b.added_doc_paths[0].startswith("modules/app_added_mod_py__")
+    assert len(rep_b.deleted_doc_paths) == 1 and rep_b.deleted_doc_paths[0].startswith("modules/app_other_py__")
+    assert "repository.md" in rep_b.updated_doc_paths
+    assert len(rep_b.reused_doc_paths) >= 4
+    # Reused docs were NOT rendered through _render_doc_from_inputs
+    assert set(rendered_paths_spy) == {*rep_b.added_doc_paths, *rep_b.updated_doc_paths}
+    assert set(rendered_paths_spy).isdisjoint(rep_b.reused_doc_paths)
+    # Deleted document removed on disk
+    assert not (out_dir / rep_b.deleted_doc_paths[0]).exists()
+
+    # Exact byte-for-byte parity vs fresh full export
+    full_ref_b = tmp_path / "okf_full_ref_b"
+    full_res_b = serializer.serialize(snap_b, full_ref_b)
+    assert set(inc_res_b.rendered_files.keys()) == set(full_res_b.rendered_files.keys())
+    for rel_path, expected_bytes in full_res_b.rendered_files.items():
+        assert inc_res_b.rendered_files[rel_path] == expected_bytes, rel_path
+        assert (out_dir / rel_path).read_bytes() == expected_bytes, rel_path
+
+    # 2. repository.md forced re-render when ONLY snapshot_id changes (same render_input_hash)
+    shifted_snap_id = snap_b.id.replace(":nogit:", ":dirty:", 1)
+    assert shifted_snap_id != snap_b.id
+    snap_sid_only = snap_b.model_copy(update={"id": shifted_snap_id})
+    sid_res = serializer.serialize_incremental(snap_sid_only, out_dir, validate=True)
+    assert sid_res.incremental_report is not None
+    assert sid_res.incremental_report.mode_executed == "incremental"
+    assert sid_res.incremental_report.updated_doc_paths == ("repository.md",)
+    assert sid_res.incremental_report.reused_doc_paths == tuple(
+        sorted(rec.doc_path for rec in sid_res.documents if rec.doc_path != "repository.md")
+    )
+    assert f"- **Snapshot ID**: `{shifted_snap_id}`" in (
+        out_dir / "repository.md"
+    ).read_text(encoding="utf-8")
+    full_sid_ref = tmp_path / "okf_full_sid_ref"
+    full_sid_res = serializer.serialize(snap_sid_only, full_sid_ref, validate=True)
+    for rel_path, expected_bytes in full_sid_res.rendered_files.items():
+        assert (out_dir / rel_path).read_bytes() == expected_bytes, rel_path
+
+    # 3. Same snapshot_id with ONLY content_fingerprint change -> ALL docs (including repository.md) reuse,
+    #    mandatory structural post-staging validation runs even with validate=False
+    snap_fp_only = snap_sid_only.model_copy(update={"content_fingerprint": "f" * 64})
+    fp_res = serializer.serialize_incremental(
+        snap_fp_only, out_dir, validate=False, allow_fallback=False
+    )
+    assert fp_res.validation.status == "validated" and fp_res.validation.is_valid is True
+    assert fp_res.incremental_report is not None
+    assert fp_res.incremental_report.mode_executed == "incremental"
+    assert fp_res.incremental_report.updated_doc_paths == ()
+    assert fp_res.incremental_report.reused_doc_paths == tuple(
+        sorted(rec.doc_path for rec in fp_res.documents)
+    )
+    assert fp_res.rendered_files == serializer.render(snap_fp_only, validate=False).rendered_files
+
+    # 4. Unsafe reused-document frontmatter triggers single-doc fallback even with allow_fallback=False
+    unsafe_doc_path = next(p for p in fp_res.incremental_report.reused_doc_paths if p.startswith("dependencies/"))
+    orig_dep_text = (out_dir / unsafe_doc_path).read_text(encoding="utf-8")
+    # Inject duplicate key cleanly parsing via safe_load during verify (with validate=True or validate=False)
+    unsafe_dep_bytes = orig_dep_text.replace(
+        f"snapshot_id: {shifted_snap_id}\n",
+        f"snapshot_id: {shifted_snap_id}  # trailing comment triggers single-doc fallback\n",
+        1,
+    ).encode("utf-8")
+    (out_dir / unsafe_doc_path).write_bytes(unsafe_dep_bytes)
+    cur_manifest = json.loads((out_dir / "okf_manifest.json").read_text(encoding="utf-8"))
+    for entry in cur_manifest["documents"]:
+        if entry["doc_path"] == unsafe_doc_path:
+            entry["document_sha256"] = hashlib.sha256(unsafe_dep_bytes).hexdigest()
+    (out_dir / "okf_manifest.json").write_text(
+        json.dumps(cur_manifest, indent=2, sort_keys=False, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+
+    snap_next = snap_fp_only.model_copy(
+        update={
+            "id": snap_b.id,
+            "content_fingerprint": snap_b.content_fingerprint,
+        }
+    )
+    res_single_fb = serializer.serialize_incremental(
+        snap_next, out_dir, validate=True, allow_fallback=False
+    )
+    assert res_single_fb.incremental_report is not None
+    assert res_single_fb.incremental_report.mode_executed == "incremental"
+    assert res_single_fb.incremental_report.fallback_reason is None
+    assert "repository.md" in res_single_fb.incremental_report.updated_doc_paths
+    assert unsafe_doc_path in res_single_fb.incremental_report.updated_doc_paths
+    assert unsafe_doc_path not in res_single_fb.incremental_report.reused_doc_paths
+    assert len(res_single_fb.incremental_report.reused_doc_paths) >= 4
+    for rel_path, expected_bytes in full_res_b.rendered_files.items():
+        assert (out_dir / rel_path).read_bytes() == expected_bytes
+
+
+def test_phase3_staging_failures_rollback_warnings_recovery_and_concurrency(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    repo = tmp_path / "p3_ops_repo"
+    _create_full_okf_demo_repo(repo)
+    snap_a = KnowledgeGraphBuilder().build(repo)
+    (repo / "app" / "calc.py").write_text(
+        (repo / "app" / "calc.py").read_text(encoding="utf-8") + "\nOPS_V = 2\n",
+        encoding="utf-8",
+    )
+    snap_b = KnowledgeGraphBuilder().build(repo)
+    serializer = OKFSerializer()
+
+    out_dir = tmp_path / "okf_ops"
+    res_a = serializer.serialize(snap_a, out_dir)
+    prefix = _artifact_prefix_for_target(_validate_and_resolve_output_dir(out_dir))
+
+    # 1. Failure during staging write & post-staging validation leaves prior export untouched & cleans staging
+    orig_write_bytes = Path.write_bytes
+
+    def fail_staging_write(self: Path, data: bytes) -> int:
+        if ".staging." in str(self) and self.name.endswith(".md"):
+            raise OSError("simulated staging disk full")
+        return orig_write_bytes(self, data)
+
+    monkeypatch.setattr(Path, "write_bytes", fail_staging_write)
+    with pytest.raises(OSError, match="simulated staging disk full"):
+        serializer.serialize_incremental(snap_b, out_dir)
+    monkeypatch.undo()
+    assert list(out_dir.parent.glob(f"{prefix}.staging.*")) == []
+    assert (out_dir / "repository.md").read_bytes() == res_a.rendered_files["repository.md"]
+
+    def fail_post_staging_validate(*args: Any, **kwargs: Any) -> OKFValidationReport:
+        raise OKFValidationError(["simulated post-staging failure"])
+
+    monkeypatch.setattr(okf_mod, "validate_okf_directory", fail_post_staging_validate)
+    with pytest.raises(OKFValidationError, match="simulated post-staging failure"):
+        serializer.serialize_incremental(snap_b, out_dir)
+    monkeypatch.undo()
+    assert list(out_dir.parent.glob(f"{prefix}.staging.*")) == []
+    assert (out_dir / "repository.md").read_bytes() == res_a.rendered_files["repository.md"]
+
+    # 2. Step B os.replace failure triggers M2D.3 rollback preserving snap_a export on disk
+    orig_replace = okf_mod.os.replace
+
+    def fail_step_b(src: Any, dst: Any) -> None:
+        if ".staging." in str(src) and Path(dst) == out_dir.resolve():
+            raise OSError("simulated Step B failure")
+        orig_replace(src, dst)
+
+    monkeypatch.setattr(okf_mod.os, "replace", fail_step_b)
+    with pytest.raises(OKFSerializationError, match="restored prior export"):
+        serializer.serialize_incremental(snap_b, out_dir)
+    monkeypatch.undo()
+    assert validate_okf_directory(out_dir, snapshot=snap_a).is_valid
+    assert list(out_dir.parent.glob(f"{prefix}.backup.*")) == []
+    assert list(out_dir.parent.glob(f"{prefix}.staging.*")) == []
+
+    # 3. Step C rmtree(backup_dir) cleanup warning propagated across incremental=False, Branch A, and Branch C
+    orig_rmtree = okf_mod.shutil.rmtree
+
+    def fail_backup_rmtree(path_arg: Any, *args: Any, **kwargs: Any) -> Any:
+        if ".backup." in str(path_arg):
+            raise OSError("simulated Step C busy backup")
+        return orig_rmtree(path_arg, *args, **kwargs)
+
+    # Branch C (incremental)
+    monkeypatch.setattr(okf_mod.shutil, "rmtree", fail_backup_rmtree)
+    res_step_c_inc = serializer.serialize_incremental(snap_b, out_dir)
+    monkeypatch.undo()
+    assert any("simulated Step C busy backup" in w for w in res_step_c_inc.warnings)
+    for bdir in out_dir.parent.glob(f"{prefix}.backup.*"):
+        orig_rmtree(bdir)
+
+    # Branch A (full fallback via incompatible scanner_version)
+    snap_incompat = snap_a.model_copy(
+        update={
+            "scanner_version": "0.9.9",
+            "id": snap_a.id.replace(":0.1.0", ":0.9.9"),
+        }
+    )
+    monkeypatch.setattr(okf_mod.shutil, "rmtree", fail_backup_rmtree)
+    res_step_c_fb = serializer.serialize_incremental(snap_incompat, out_dir, validate=False)
+    monkeypatch.undo()
+    assert res_step_c_fb.incremental_report is not None
+    assert res_step_c_fb.incremental_report.mode_executed == "full"
+    assert any("simulated Step C busy backup" in w for w in res_step_c_fb.warnings)
+    for bdir in out_dir.parent.glob(f"{prefix}.backup.*"):
+        orig_rmtree(bdir)
+
+    # Standard full (incremental=False)
+    monkeypatch.setattr(okf_mod.shutil, "rmtree", fail_backup_rmtree)
+    res_step_c_full = serializer.serialize(snap_b, out_dir, incremental=False)
+    monkeypatch.undo()
+    assert res_step_c_full.incremental_report is None
+    assert any("simulated Step C busy backup" in w for w in res_step_c_full.warnings)
+    for bdir in out_dir.parent.glob(f"{prefix}.backup.*"):
+        orig_rmtree(bdir)
+
+    # 4. Branch A lock-cleanup warning during _acquire_export_lock.__exit__ MUST appear in OKFExportResult.warnings
+    (out_dir / "okf_manifest.json").write_text("{corrupt", encoding="utf-8")
+    orig_os_close = okf_mod.os.close
+
+    def fail_lock_close(fd: int) -> None:
+        orig_os_close(fd)
+        raise OSError("simulated lock close failure")
+
+    monkeypatch.setattr(okf_mod.os, "close", fail_lock_close)
+    res_branch_a_lock_warn = serializer.serialize_incremental(snap_b, out_dir)
+    monkeypatch.undo()
+    assert res_branch_a_lock_warn.incremental_report is not None
+    assert res_branch_a_lock_warn.incremental_report.mode_executed == "full"
+    assert res_branch_a_lock_warn.incremental_report.fallback_reason == "corrupt_manifest"
+    assert res_branch_a_lock_warn.validation.is_valid is True
+    assert len(res_branch_a_lock_warn.documents) >= 10
+    assert res_branch_a_lock_warn.entity_registry
+    assert res_branch_a_lock_warn.manifest["snapshot_id"] == snap_b.id
+    assert "okf_manifest.json" in res_branch_a_lock_warn.rendered_files
+    assert any("simulated lock close failure" in w for w in res_branch_a_lock_warn.warnings)
+
+    # 5. Pre-export crash recovery (Case A: missing target restored from valid backup) before incremental check
+    # Reset cleanly to snap_a, move out_dir to .backup.*, then run serialize_incremental(snap_a) -> heals & no-ops!
+    serializer.serialize(snap_a, out_dir)
+    crashed_backup = out_dir.parent / f"{prefix}.backup.99999.deadbeef"
+    orig_replace(out_dir, crashed_backup)
+    assert not out_dir.exists()
+    res_recovered = serializer.serialize_incremental(snap_a, out_dir)
+    assert res_recovered.incremental_report is not None
+    assert res_recovered.incremental_report.mode_executed == "no_op"
+    assert validate_okf_directory(out_dir, snapshot=snap_a).is_valid
+
+    # 6. Concurrent exports & zero-timeout contention
+    lock_held = threading.Event()
+    release_lock = threading.Event()
+    worker_errors: List[BaseException] = []
+
+    def hold_inproc_lock() -> None:
+        try:
+            in_lock = _get_in_process_export_lock(_validate_and_resolve_output_dir(out_dir))
+            assert in_lock.acquire(timeout=2.0)
+            try:
+                lock_held.set()
+                assert release_lock.wait(timeout=5.0)
+            finally:
+                in_lock.release()
+        except BaseException as exc:  # pragma: no cover
+            worker_errors.append(exc)
+
+    holder = threading.Thread(target=hold_inproc_lock)
+    holder.start()
+    try:
+        assert lock_held.wait(timeout=2.0)
+        with pytest.raises(OKFSerializationError, match="Timed out acquiring in-process OKF export lock"):
+            serializer.serialize_incremental(snap_b, out_dir, lock_timeout_seconds=0.0)
+    finally:
+        release_lock.set()
+        holder.join(timeout=5.0)
+    assert worker_errors == []
+
+    # Concurrent incremental exports serialize safely under lock
+    thread_results: List[OKFExportResult] = []
+    thread_lock = threading.Lock()
+
+    def run_export(target_snap: Any) -> None:
+        try:
+            r = serializer.serialize_incremental(target_snap, out_dir, lock_timeout_seconds=10.0)
+            with thread_lock:
+                thread_results.append(r)
+        except BaseException as exc:  # pragma: no cover
+            worker_errors.append(exc)
+
+    t1 = threading.Thread(target=run_export, args=(snap_b,))
+    t2 = threading.Thread(target=run_export, args=(snap_b,))
+    t1.start()
+    t2.start()
+    t1.join(timeout=20.0)
+    t2.join(timeout=20.0)
+    assert worker_errors == []
+    assert len(thread_results) == 2
+    assert validate_okf_directory(out_dir, snapshot=snap_b).is_valid
+    assert {r.incremental_report.mode_executed for r in thread_results if r.incremental_report} == {
+        "incremental",
+        "no_op",
+    }

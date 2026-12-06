@@ -178,12 +178,34 @@ class KnowledgeDocumentRecord:
 
 @dataclass(frozen=True)
 class OKFValidationReport:
-    """Structured result from validating an OKF export directory or in-memory bundle."""
+    """Structured result from validating an OKF export directory or in-memory bundle.
+
+    Callers must inspect ``status`` before interpreting ``is_valid=False``:
+    ``status="skipped"`` means validation was not executed (neither pass nor failure),
+    whereas ``status="validated"`` with ``is_valid=False`` means validation executed
+    and failed.
+    """
 
     is_valid: bool
     errors: Tuple[str, ...]
     checked_documents: int
     checked_links: int
+    status: Literal["validated", "skipped"] = "validated"
+
+
+@dataclass(frozen=True)
+class OKFIncrementalReport:
+    """Structured summary of incremental export mode, fallback reason, and doc outcomes."""
+
+    mode_requested: Literal["full", "incremental"]
+    mode_executed: Literal["full", "incremental", "no_op"]
+    fallback_reason: Optional[str]
+    added_doc_paths: Tuple[str, ...]
+    updated_doc_paths: Tuple[str, ...]
+    reused_doc_paths: Tuple[str, ...]
+    deleted_doc_paths: Tuple[str, ...]
+    previous_snapshot_id: Optional[str]
+    target_snapshot_id: str
 
 
 @dataclass(frozen=True)
@@ -199,6 +221,7 @@ class OKFExportResult:
     manifest: Mapping[str, Any]
     validation: OKFValidationReport
     warnings: Tuple[str, ...] = ()
+    incremental_report: Optional[OKFIncrementalReport] = None
 
 
 _EXPORT_LOCKS_GUARD = threading.Lock()
@@ -1346,6 +1369,7 @@ class _ExistingExportVerification:
     prev_manifest: Optional[Mapping[str, Any]]
     verified_bytes_by_path: Mapping[str, bytes]
     verified_manifest_bytes: Optional[bytes]
+    validation_report: Optional[OKFValidationReport] = None
 
 
 @dataclass(frozen=True)
@@ -2744,6 +2768,7 @@ def _verify_existing_export_for_incremental(
         prev_snap_id == snapshot.id
         and prev_manifest["content_fingerprint"] == snapshot.content_fingerprint
     )
+    noop_validation: Optional[OKFValidationReport] = None
     if is_noop_candidate and validate:
         noop_report = _validate_rendered_bundle(
             manifest=prev_manifest,
@@ -2753,6 +2778,7 @@ def _verify_existing_export_for_incremental(
         )
         if not noop_report.is_valid:
             return _untrusted_export("corrupt_existing_export")
+        noop_validation = noop_report
 
     return _ExistingExportVerification(
         trusted=True,
@@ -2763,7 +2789,139 @@ def _verify_existing_export_for_incremental(
         prev_manifest=prev_manifest,
         verified_bytes_by_path=verified_bytes_by_path,
         verified_manifest_bytes=manifest_bytes,
+        validation_report=noop_validation,
     )
+
+
+def _assemble_manifest_and_bundle(
+    snapshot: RepositorySnapshot,
+    *,
+    reg: _RegistryState,
+    doc_records: Sequence[KnowledgeDocumentRecord],
+    rendered_files: Mapping[str, bytes],
+) -> Tuple[Dict[str, Any], Dict[str, bytes]]:
+    """Build deterministic okf_manifest.json and combined file bundle from rendered docs."""
+    manifest: Dict[str, Any] = {
+        "okf_version": OKF_VERSION,
+        "snapshot_id": snapshot.id,
+        "repo_id": snapshot.repository.id,
+        "commit_sha": snapshot.commit_sha,
+        "content_fingerprint": snapshot.content_fingerprint,
+        "schema_version": snapshot.schema_version,
+        "scanner_version": snapshot.scanner_version,
+        "entity_registry": {
+            eid: {
+                "doc_path": reg.entity_registry[eid].doc_path,
+                "anchor": reg.entity_registry[eid].anchor,
+            }
+            for eid in sorted(reg.entity_registry.keys())
+        },
+        "documents": [
+            {
+                "doc_id": rec.doc_id,
+                "doc_path": rec.doc_path,
+                "doc_type": rec.doc_type,
+                "entity_ids": list(rec.entity_ids),
+                "primary_entity_content_hash": rec.primary_entity_content_hash,
+                "aggregate_content_hash": rec.aggregate_content_hash,
+                "render_input_hash": rec.render_input_hash,
+                "document_sha256": rec.document_sha256,
+            }
+            for rec in doc_records
+        ],
+    }
+    manifest_bytes = (
+        json.dumps(manifest, indent=2, sort_keys=False, ensure_ascii=False) + "\n"
+    ).encode("utf-8")
+    all_files: Dict[str, bytes] = {**rendered_files, "okf_manifest.json": manifest_bytes}
+    return manifest, all_files
+
+
+def _stage_validate_and_promote_bundle(
+    canonical_target: Path,
+    artifact_prefix: str,
+    *,
+    snapshot: RepositorySnapshot,
+    all_files: Mapping[str, bytes],
+    validate: bool,
+) -> Tuple[OKFValidationReport, Tuple[str, ...]]:
+    """Stage bundle files, run full M2D.3 validation, and promote via atomic backup-swap."""
+    staging_dir = (
+        canonical_target.parent
+        / f"{artifact_prefix}.staging.{os.getpid()}.{uuid4().hex[:8]}"
+    )
+    try:
+        staging_dir.mkdir(parents=True, exist_ok=False)
+    except OSError as exc:
+        raise OKFSerializationError(
+            f"Failed creating OKF staging directory '{staging_dir}': {exc}"
+        ) from exc
+
+    staging_warnings: List[str] = []
+    report: Optional[OKFValidationReport] = None
+    try:
+        for rel_path in sorted(all_files):
+            if rel_path == "okf_manifest.json":
+                continue
+            dest = staging_dir / rel_path
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(all_files[rel_path])
+
+        (staging_dir / "okf_manifest.json").write_bytes(all_files["okf_manifest.json"])
+
+        report = validate_okf_directory(
+            staging_dir,
+            snapshot=snapshot if validate else None,
+            raise_on_error=True,
+        )
+
+        if not _target_exists_as_dir(canonical_target):
+            try:
+                os.replace(staging_dir, canonical_target)
+            except OSError as exc:
+                raise OKFSerializationError(
+                    f"Failed promoting staged OKF directory '{staging_dir}' to '{canonical_target}': {exc}"
+                ) from exc
+        else:
+            backup_dir = (
+                canonical_target.parent
+                / f"{artifact_prefix}.backup.{os.getpid()}.{uuid4().hex[:8]}"
+            )
+            try:
+                os.replace(canonical_target, backup_dir)
+            except OSError as exc:
+                raise OKFSerializationError(
+                    f"Failed moving existing OKF output_dir '{canonical_target}' to backup '{backup_dir}': {exc}"
+                ) from exc
+
+            try:
+                os.replace(staging_dir, canonical_target)
+            except OSError as step_b_exc:
+                try:
+                    os.replace(backup_dir, canonical_target)
+                except OSError as rollback_exc:
+                    raise OKFSerializationError(
+                        f"Failed promoting staged OKF directory '{staging_dir}' to '{canonical_target}' "
+                        f"and failed rolling back backup '{backup_dir}': "
+                        f"promote={step_b_exc}; rollback={rollback_exc}"
+                    ) from step_b_exc
+                raise OKFSerializationError(
+                    f"Failed promoting staged OKF directory '{staging_dir}' to '{canonical_target}'; "
+                    f"restored prior export from '{backup_dir}': {step_b_exc}"
+                ) from step_b_exc
+
+            try:
+                shutil.rmtree(backup_dir)
+            except OSError as cleanup_exc:
+                staging_warnings.append(
+                    f"OKF post-swap backup cleanup warning for '{backup_dir}': {cleanup_exc}"
+                )
+    finally:
+        if staging_dir.exists():
+            shutil.rmtree(staging_dir, ignore_errors=True)
+
+    assert report is not None
+    return report, tuple(staging_warnings)
 
 
 class OKFSerializer:
@@ -2995,40 +3153,12 @@ class OKFSerializer:
         doc_records = tuple(rec for rec, _ in rendered_docs)
         rendered_files: Dict[str, bytes] = {rec.doc_path: payload for rec, payload in rendered_docs}
 
-        manifest: Dict[str, Any] = {
-            "okf_version": OKF_VERSION,
-            "snapshot_id": snapshot.id,
-            "repo_id": snapshot.repository.id,
-            "commit_sha": snapshot.commit_sha,
-            "content_fingerprint": snapshot.content_fingerprint,
-            "schema_version": snapshot.schema_version,
-            "scanner_version": snapshot.scanner_version,
-            "entity_registry": {
-                eid: {
-                    "doc_path": reg.entity_registry[eid].doc_path,
-                    "anchor": reg.entity_registry[eid].anchor,
-                }
-                for eid in sorted(reg.entity_registry.keys())
-            },
-            "documents": [
-                {
-                    "doc_id": rec.doc_id,
-                    "doc_path": rec.doc_path,
-                    "doc_type": rec.doc_type,
-                    "entity_ids": list(rec.entity_ids),
-                    "primary_entity_content_hash": rec.primary_entity_content_hash,
-                    "aggregate_content_hash": rec.aggregate_content_hash,
-                    "render_input_hash": rec.render_input_hash,
-                    "document_sha256": rec.document_sha256,
-                }
-                for rec in doc_records
-            ],
-        }
-        manifest_bytes = (
-            json.dumps(manifest, indent=2, sort_keys=False, ensure_ascii=False) + "\n"
-        ).encode("utf-8")
-
-        all_files: Dict[str, bytes] = {**rendered_files, "okf_manifest.json": manifest_bytes}
+        manifest, all_files = _assemble_manifest_and_bundle(
+            snapshot,
+            reg=reg,
+            doc_records=doc_records,
+            rendered_files=rendered_files,
+        )
 
         report = _validate_rendered_bundle(
             manifest=manifest,
@@ -3049,6 +3179,206 @@ class OKFSerializer:
             validation=report,
         )
 
+    def _serialize_incremental_under_lock(
+        self,
+        snapshot: RepositorySnapshot,
+        canonical_target: Path,
+        artifact_prefix: str,
+        *,
+        validate: bool,
+        allow_fallback: bool,
+        warnings: List[str],
+    ) -> Tuple[
+        Tuple[KnowledgeDocumentRecord, ...],
+        Dict[str, EntityTarget],
+        Dict[str, bytes],
+        Dict[str, Any],
+        OKFValidationReport,
+        OKFIncrementalReport,
+    ]:
+        """Execute incremental verification, planning, rendering/refresh, and M2D.3 promotion."""
+        _recover_and_prepare_output_dir(canonical_target, artifact_prefix)
+        ver = _verify_existing_export_for_incremental(
+            canonical_target, snapshot, validate=validate
+        )
+
+        # Branch A: untrusted prior export or incompatible snapshot envelope
+        if not ver.trusted or not ver.compatible:
+            if not allow_fallback:
+                raise OKFSerializationError(
+                    f"Incremental OKF export aborted with allow_fallback=False: {ver.fallback_reason}"
+                )
+
+            full_result = self.render(snapshot, validate=False)
+            new_paths = {rec.doc_path for rec in full_result.documents}
+            if not ver.trusted or ver.prev_manifest is None:
+                added_paths = tuple(sorted(new_paths))
+                updated_paths: Tuple[str, ...] = ()
+                deleted_paths: Tuple[str, ...] = ()
+                prev_snap_id: Optional[str] = None
+            else:
+                prev_paths = {rec["doc_path"] for rec in ver.prev_manifest["documents"]}
+                added_paths = tuple(sorted(new_paths - prev_paths))
+                updated_paths = tuple(sorted(new_paths & prev_paths))
+                deleted_paths = tuple(sorted(prev_paths - new_paths))
+                prev_snap_id = ver.previous_snapshot_id
+
+            doc_records = full_result.documents
+            entity_registry = dict(full_result.entity_registry)
+            all_files = dict(full_result.rendered_files)
+            manifest = dict(full_result.manifest)
+            validation_report, staging_warnings = _stage_validate_and_promote_bundle(
+                canonical_target,
+                artifact_prefix,
+                snapshot=snapshot,
+                all_files=all_files,
+                validate=validate,
+            )
+            warnings.extend(staging_warnings)
+            inc_report = OKFIncrementalReport(
+                mode_requested="incremental",
+                mode_executed="full",
+                fallback_reason=ver.fallback_reason,
+                added_doc_paths=added_paths,
+                updated_doc_paths=updated_paths,
+                reused_doc_paths=(),
+                deleted_doc_paths=deleted_paths,
+                previous_snapshot_id=prev_snap_id,
+                target_snapshot_id=snapshot.id,
+            )
+            return doc_records, entity_registry, all_files, manifest, validation_report, inc_report
+
+        assert ver.prev_manifest is not None
+
+        # Branch B: verified no-op (zero staging writes or directory swaps)
+        if ver.is_noop:
+            assert ver.verified_manifest_bytes is not None
+            doc_records = tuple(
+                KnowledgeDocumentRecord(
+                    doc_id=rec["doc_id"],
+                    doc_path=rec["doc_path"],
+                    doc_type=rec["doc_type"],
+                    entity_ids=tuple(rec["entity_ids"]),
+                    primary_entity_content_hash=rec["primary_entity_content_hash"],
+                    aggregate_content_hash=rec["aggregate_content_hash"],
+                    document_sha256=rec["document_sha256"],
+                    render_input_hash=rec.get("render_input_hash"),
+                )
+                for rec in sorted(
+                    ver.prev_manifest["documents"], key=lambda item: item["doc_path"]
+                )
+            )
+            entity_registry = {
+                eid: EntityTarget(doc_path=loc["doc_path"], anchor=loc["anchor"])
+                for eid, loc in sorted(ver.prev_manifest["entity_registry"].items())
+            }
+            all_files = {
+                **ver.verified_bytes_by_path,
+                "okf_manifest.json": ver.verified_manifest_bytes,
+            }
+            manifest = dict(ver.prev_manifest)
+            if validate:
+                assert ver.validation_report is not None
+                validation_report = ver.validation_report
+            else:
+                validation_report = OKFValidationReport(
+                    is_valid=False,
+                    errors=(),
+                    checked_documents=0,
+                    checked_links=0,
+                    status="skipped",
+                )
+            inc_report = OKFIncrementalReport(
+                mode_requested="incremental",
+                mode_executed="no_op",
+                fallback_reason=None,
+                added_doc_paths=(),
+                updated_doc_paths=(),
+                reused_doc_paths=tuple(sorted(rec.doc_path for rec in doc_records)),
+                deleted_doc_paths=(),
+                previous_snapshot_id=ver.previous_snapshot_id,
+                target_snapshot_id=snapshot.id,
+            )
+            return doc_records, entity_registry, all_files, manifest, validation_report, inc_report
+
+        # Branch C: selective render + envelope refresh + M2D.3 atomic backup-swap
+        reg, entity_hashes, edges_by_source, edges_by_target, syms_by_mod, resolutions_by_mod = (
+            self._prepare_render_state(snapshot)
+        )
+        inputs_by_path = self._build_all_render_inputs(
+            snapshot,
+            reg=reg,
+            entity_hashes=entity_hashes,
+            edges_by_source=edges_by_source,
+            edges_by_target=edges_by_target,
+            syms_by_mod=syms_by_mod,
+            resolutions_by_mod=resolutions_by_mod,
+        )
+        added_paths, updated_paths, reused_paths, deleted_paths = _plan_document_updates(
+            inputs_by_path,
+            ver.prev_manifest,
+            new_snapshot_id=snapshot.id,
+        )
+
+        records_by_path: Dict[str, KnowledgeDocumentRecord] = {}
+        rendered_files: Dict[str, bytes] = {}
+        for doc_path in (*added_paths, *updated_paths):
+            rec, payload = self._render_doc_from_inputs(
+                inputs_by_path[doc_path],
+                snapshot_id=snapshot.id,
+                content_fingerprint=snapshot.content_fingerprint,
+            )
+            records_by_path[doc_path] = rec
+            rendered_files[doc_path] = payload
+
+        actual_updated = list(updated_paths)
+        actual_reused: List[str] = []
+        for doc_path in reused_paths:
+            rec, payload, fell_back = self._refresh_reused_document_or_fallback(
+                inputs_by_path[doc_path],
+                existing_bytes=ver.verified_bytes_by_path[doc_path],
+                snapshot_id=snapshot.id,
+                content_fingerprint=snapshot.content_fingerprint,
+                allow_fallback=allow_fallback,
+            )
+            records_by_path[doc_path] = rec
+            rendered_files[doc_path] = payload
+            if fell_back:
+                actual_updated.append(doc_path)
+            else:
+                actual_reused.append(doc_path)
+
+        actual_updated.sort()
+        actual_reused.sort()
+        doc_records = tuple(records_by_path[p] for p in sorted(inputs_by_path))
+        entity_registry = dict(reg.entity_registry)
+        manifest, all_files = _assemble_manifest_and_bundle(
+            snapshot,
+            reg=reg,
+            doc_records=doc_records,
+            rendered_files=rendered_files,
+        )
+        validation_report, staging_warnings = _stage_validate_and_promote_bundle(
+            canonical_target,
+            artifact_prefix,
+            snapshot=snapshot,
+            all_files=all_files,
+            validate=validate,
+        )
+        warnings.extend(staging_warnings)
+        inc_report = OKFIncrementalReport(
+            mode_requested="incremental",
+            mode_executed="incremental",
+            fallback_reason=None,
+            added_doc_paths=tuple(added_paths),
+            updated_doc_paths=tuple(actual_updated),
+            reused_doc_paths=tuple(actual_reused),
+            deleted_doc_paths=tuple(deleted_paths),
+            previous_snapshot_id=ver.previous_snapshot_id,
+            target_snapshot_id=snapshot.id,
+        )
+        return doc_records, entity_registry, all_files, manifest, validation_report, inc_report
+
     def serialize(
         self,
         snapshot: RepositorySnapshot,
@@ -3056,29 +3386,67 @@ class OKFSerializer:
         *,
         validate: bool = True,
         lock_timeout_seconds: float = 5.0,
+        incremental: bool = False,
+        allow_fallback: bool = True,
     ) -> OKFExportResult:
         """Render, validate, and export OKF Markdown documents + okf_manifest.json to output_dir.
 
-        Ownership, synchronization, and replacement semantics (M2D.3):
-        - ``output_dir`` is exclusively owned by the OKF exporter. The full-directory backup-swap
-          replaces the entire previous contents of ``output_dir`` (including non-Markdown files),
-          while strictly preserving all unrelated sibling files and directories in ``output_dir.parent``.
+        Ownership, synchronization, and replacement semantics (M2D.3 / M2E):
+        - ``output_dir`` is exclusively owned by the OKF exporter. Any non-no-op export replaces
+          the entire previous contents of ``output_dir`` (including non-Markdown files) via the
+          two-rename backup-swap, while strictly preserving unrelated siblings in
+          ``output_dir.parent``. A verified ``no_op`` incremental export leaves disk untouched.
         - ``output_dir`` is validated (rejecting symlinks including broken symlinks, regular files,
           and filesystem roots) and canonically resolved before lock acquisition or crash recovery.
-        - All documents are rendered and validated in memory via ``render()`` and staged/validated in
-          a target-scoped staging directory prior to promotion.
-        - Promotion uses a two-rename backup-swap (``output_dir -> backup_dir``, then
-          ``staging_dir -> output_dir``, then ``rmtree(backup_dir)``) under a single-writer lock.
-          This provides rollback and crash-recovery safety, but does not guarantee uninterrupted
-          directory visibility to concurrent readers that do not acquire the export lock.
+        - Passing ``incremental=False`` with ``allow_fallback=False`` raises ``ValueError``.
+        - Result construction is deferred until after the export lock context exits so both
+          Step C backup-cleanup warnings and lock-cleanup warnings populate ``warnings``.
         """
+        if not incremental and not allow_fallback:
+            raise ValueError("allow_fallback=False is only valid when incremental=True")
         timeout_seconds = _validate_lock_timeout(lock_timeout_seconds)
-        result = self.render(snapshot, validate=validate)
-        canonical_target = _validate_and_resolve_output_dir(output_dir)
-        artifact_prefix = _artifact_prefix_for_target(canonical_target)
 
         warnings: List[str] = []
-        report: Optional[OKFValidationReport] = None
+
+        if not incremental:
+            full_result = self.render(snapshot, validate=validate)
+            canonical_target = _validate_and_resolve_output_dir(output_dir)
+            artifact_prefix = _artifact_prefix_for_target(canonical_target)
+
+            with _acquire_export_lock(
+                canonical_target,
+                artifact_prefix,
+                lock_timeout_seconds=timeout_seconds,
+                warnings=warnings,
+            ):
+                _recover_and_prepare_output_dir(canonical_target, artifact_prefix)
+                validation_report, staging_warnings = _stage_validate_and_promote_bundle(
+                    canonical_target,
+                    artifact_prefix,
+                    snapshot=snapshot,
+                    all_files=full_result.rendered_files,
+                    validate=validate,
+                )
+                warnings.extend(staging_warnings)
+
+            return OKFExportResult(
+                snapshot_id=full_result.snapshot_id,
+                output_dir=canonical_target,
+                manifest_path=canonical_target / "okf_manifest.json",
+                documents=full_result.documents,
+                entity_registry=full_result.entity_registry,
+                rendered_files=full_result.rendered_files,
+                manifest=full_result.manifest,
+                validation=validation_report,
+                warnings=tuple(warnings),
+                incremental_report=None,
+            )
+
+        if validate:
+            validate_repository_snapshot(snapshot, raise_on_error=True)
+
+        canonical_target = _validate_and_resolve_output_dir(output_dir)
+        artifact_prefix = _artifact_prefix_for_target(canonical_target)
 
         with _acquire_export_lock(
             canonical_target,
@@ -3086,94 +3454,52 @@ class OKFSerializer:
             lock_timeout_seconds=timeout_seconds,
             warnings=warnings,
         ):
-            _recover_and_prepare_output_dir(canonical_target, artifact_prefix)
-
-            staging_dir = (
-                canonical_target.parent
-                / f"{artifact_prefix}.staging.{os.getpid()}.{uuid4().hex[:8]}"
+            (
+                doc_records,
+                entity_registry,
+                all_files,
+                manifest,
+                validation_report,
+                inc_report,
+            ) = self._serialize_incremental_under_lock(
+                snapshot,
+                canonical_target,
+                artifact_prefix,
+                validate=validate,
+                allow_fallback=allow_fallback,
+                warnings=warnings,
             )
-            try:
-                staging_dir.mkdir(parents=True, exist_ok=False)
-            except OSError as exc:
-                raise OKFSerializationError(
-                    f"Failed creating OKF staging directory '{staging_dir}': {exc}"
-                ) from exc
 
-            try:
-                for rel_path in sorted(result.rendered_files):
-                    if rel_path == "okf_manifest.json":
-                        continue
-                    dest = staging_dir / rel_path
-                    dest.parent.mkdir(parents=True, exist_ok=True)
-                    dest.write_bytes(result.rendered_files[rel_path])
-
-                (staging_dir / "okf_manifest.json").write_bytes(
-                    result.rendered_files["okf_manifest.json"]
-                )
-
-                report = validate_okf_directory(
-                    staging_dir,
-                    snapshot=snapshot if validate else None,
-                    raise_on_error=True,
-                )
-
-                if not _target_exists_as_dir(canonical_target):
-                    try:
-                        os.replace(staging_dir, canonical_target)
-                    except OSError as exc:
-                        raise OKFSerializationError(
-                            f"Failed promoting staged OKF directory '{staging_dir}' to '{canonical_target}': {exc}"
-                        ) from exc
-                else:
-                    backup_dir = (
-                        canonical_target.parent
-                        / f"{artifact_prefix}.backup.{os.getpid()}.{uuid4().hex[:8]}"
-                    )
-                    try:
-                        os.replace(canonical_target, backup_dir)
-                    except OSError as exc:
-                        raise OKFSerializationError(
-                            f"Failed moving existing OKF output_dir '{canonical_target}' to backup '{backup_dir}': {exc}"
-                        ) from exc
-
-                    try:
-                        os.replace(staging_dir, canonical_target)
-                    except OSError as step_b_exc:
-                        try:
-                            os.replace(backup_dir, canonical_target)
-                        except OSError as rollback_exc:
-                            raise OKFSerializationError(
-                                f"Failed promoting staged OKF directory '{staging_dir}' to '{canonical_target}' "
-                                f"and failed rolling back backup '{backup_dir}': "
-                                f"promote={step_b_exc}; rollback={rollback_exc}"
-                            ) from step_b_exc
-                        raise OKFSerializationError(
-                            f"Failed promoting staged OKF directory '{staging_dir}' to '{canonical_target}'; "
-                            f"restored prior export from '{backup_dir}': {step_b_exc}"
-                        ) from step_b_exc
-
-                    try:
-                        shutil.rmtree(backup_dir)
-                    except OSError as cleanup_exc:
-                        warnings.append(
-                            f"OKF post-swap backup cleanup warning for '{backup_dir}': {cleanup_exc}"
-                        )
-            finally:
-                if staging_dir.exists():
-                    shutil.rmtree(staging_dir, ignore_errors=True)
-
-        assert report is not None
-        manifest_file = canonical_target / "okf_manifest.json"
         return OKFExportResult(
-            snapshot_id=result.snapshot_id,
+            snapshot_id=snapshot.id,
             output_dir=canonical_target,
-            manifest_path=manifest_file,
-            documents=result.documents,
-            entity_registry=result.entity_registry,
-            rendered_files=result.rendered_files,
-            manifest=result.manifest,
-            validation=report,
+            manifest_path=canonical_target / "okf_manifest.json",
+            documents=doc_records,
+            entity_registry=entity_registry,
+            rendered_files=all_files,
+            manifest=manifest,
+            validation=validation_report,
             warnings=tuple(warnings),
+            incremental_report=inc_report,
+        )
+
+    def serialize_incremental(
+        self,
+        snapshot: RepositorySnapshot,
+        output_dir: Union[str, Path],
+        *,
+        validate: bool = True,
+        lock_timeout_seconds: float = 5.0,
+        allow_fallback: bool = True,
+    ) -> OKFExportResult:
+        """Convenience wrapper for incremental OKF export (``incremental=True``)."""
+        return self.serialize(
+            snapshot,
+            output_dir,
+            validate=validate,
+            lock_timeout_seconds=lock_timeout_seconds,
+            incremental=True,
+            allow_fallback=allow_fallback,
         )
 
     def _base_envelope(
@@ -4538,6 +4864,7 @@ __all__ = [
     "EntityTarget",
     "KnowledgeDocumentRecord",
     "OKFExportResult",
+    "OKFIncrementalReport",
     "OKFSerializationError",
     "OKFSerializer",
     "OKFValidationError",
