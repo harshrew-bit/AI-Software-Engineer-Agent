@@ -9,12 +9,17 @@ import sqlite3
 from pathlib import Path
 
 import pytest
+from pydantic import BaseModel
 from sqlalchemy import CheckConstraint, ForeignKeyConstraint, UniqueConstraint, create_engine, inspect, text
 from sqlalchemy.exc import IntegrityError
 
+from app.knowledge.builder import build_repository_snapshot
 from app.knowledge.db_schema import knowledge_metadata
 from app.knowledge.hashing import (
+    SNAPSHOT_GRAPH_DIGEST_VERSION,
+    SUPPORTED_SNAPSHOT_GRAPH_DIGEST_VERSIONS,
     canonical_fact_hash,
+    compute_snapshot_graph_digest,
     fact_hash,
     import_observation_hash,
     inference_hash,
@@ -25,16 +30,21 @@ from app.knowledge.schema import (
     DependencySpecifier,
     DirectoryEntity,
     FactProvenance,
+    FileFingerprint,
     FrameworkEntity,
     ImportBinding,
     ImportObservation,
+    ImportResolution,
     InferenceProvenance,
+    KnowledgeEdge,
     ModuleEntity,
     RepositoryEntity,
+    RepositorySnapshot,
     SymbolEntity,
+    TestEvidenceRecord,
 )
 from app.models.db_models import Base as TaskBase
-from app.repository_scanner.models import LanguageStat
+from app.repository_scanner.models import DiscoveredFile, LanguageStat
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
@@ -506,9 +516,379 @@ def test_knowledge_ddl_metadata_constraints_fks_and_sqlite_enforcement(tmp_path:
             )
         conn.rollback()
 
+        # CHECK constraint rejects invalid graph_digest_version / graph_sha256 pairings
+        for bad_ver, bad_sha in [
+            ("v1", None),
+            (None, "a" * 64),
+            ("v2", "a" * 64),
+            ("v1", "short"),
+        ]:
+            with pytest.raises(IntegrityError):
+                conn.execute(
+                    text(
+                        "INSERT INTO repository_snapshots "
+                        "(id, repo_id, commit_sha, content_fingerprint, schema_version, scanner_version, "
+                        "graph_digest_version, graph_sha256, created_at) "
+                        "VALUES ('s_bad_digest', 'r1', NULL, :fp, '1.0.0', '0.1.0', :gv, :gs, '2026-11-29T00:00:00')"
+                    ),
+                    {"fp": "0" * 64, "gv": bad_ver, "gs": bad_sha},
+                )
+            conn.rollback()
+
     engine.dispose()
     assert len(knowledge_metadata.tables) == 7
     assert any(
         isinstance(c, CheckConstraint)
         for c in knowledge_metadata.tables["import_resolutions"].constraints
     )
+
+
+def test_compute_snapshot_graph_digest_determinism_order_and_nested_sensitivity(tmp_path: Path):
+    """Verify v1 graph_sha256 is deterministic, order-sensitive, and sensitive to nested edits."""
+    repo = tmp_path / "digest_repo"
+    repo.mkdir()
+    (repo / "mod_a.py").write_text("def first():\n    return 1\n\ndef second():\n    return 2\n", encoding="utf-8")
+    snap = build_repository_snapshot(repo)
+    assert len(snap.symbols) >= 2
+
+    ver1, sha1 = compute_snapshot_graph_digest(snap)
+    ver2, sha2 = compute_snapshot_graph_digest(snap)
+    assert ver1 == SNAPSHOT_GRAPH_DIGEST_VERSION == "v1"
+    assert ver2 == "v1"
+    assert _SHA256_RE.fullmatch(sha1)
+    assert sha1 == sha2
+
+    # Swapping collection order changes the digest (covers storage ordinal permutation)
+    swapped_syms = list(snap.symbols)
+    swapped_syms[0], swapped_syms[1] = swapped_syms[1], swapped_syms[0]
+    snap_swapped = snap.model_copy(update={"symbols": swapped_syms})
+    _, sha_swapped = compute_snapshot_graph_digest(snap_swapped)
+    assert sha_swapped != sha1
+
+    # Nested field modification (not covered by fact_hash) changes the digest
+    mod0 = snap.modules[0].model_copy(update={"line_count": (snap.modules[0].line_count or 0) + 10})
+    snap_edited = snap.model_copy(update={"modules": [mod0, *snap.modules[1:]]})
+    _, sha_edited = compute_snapshot_graph_digest(snap_edited)
+    assert sha_edited != sha1
+
+
+def test_compute_snapshot_graph_digest_sorted_collections_and_version_registry(tmp_path: Path):
+    """Sorted child collections are order-invariant while node collections and registry versions are strict."""
+    repo = tmp_path / "sorted_digest_repo"
+    (repo / "pkg").mkdir(parents=True)
+    (repo / "tests").mkdir()
+    (repo / "pyproject.toml").write_text(
+        '[project]\nname = "demo"\nversion = "0.1.0"\ndependencies = ["fastapi>=0.110"]\n',
+        encoding="utf-8",
+    )
+    (repo / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+    (repo / "pkg" / "a.py").write_text(
+        "import os\nfrom fastapi import FastAPI\n\ndef alpha():\n    return 1\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "test_a.py").write_text(
+        "from pkg.a import alpha\n\ndef test_alpha():\n    assert alpha() == 1\n",
+        encoding="utf-8",
+    )
+    snap = build_repository_snapshot(repo)
+    assert len(snap.file_inventory) >= 2
+    assert len(snap.file_fingerprints) >= 2
+    assert len(snap.import_resolutions) >= 2
+    assert len(snap.edges) >= 2
+    assert len(snap.modules) >= 2
+
+    ver, baseline_sha = compute_snapshot_graph_digest(snap)
+    assert ver in SUPPORTED_SNAPSHOT_GRAPH_DIGEST_VERSIONS
+
+    # Reversing the 4 SQL-sorted collections must keep the exact same digest
+    unsorted_snap = snap.model_copy(
+        update={
+            "file_inventory": list(reversed(snap.file_inventory)),
+            "file_fingerprints": list(reversed(snap.file_fingerprints)),
+            "import_resolutions": list(reversed(snap.import_resolutions)),
+            "edges": list(reversed(snap.edges)),
+        }
+    )
+    _, unsorted_sha = compute_snapshot_graph_digest(unsorted_snap)
+    assert unsorted_sha == baseline_sha
+
+    # Permuting knowledge_nodes collections (ordinal-backed) must still change the digest
+    swapped_mods = snap.model_copy(
+        update={"modules": [snap.modules[1], snap.modules[0], *snap.modules[2:]]}
+    )
+    _, swapped_mod_sha = compute_snapshot_graph_digest(swapped_mods)
+    assert swapped_mod_sha != baseline_sha
+
+    # Explicit version dispatch & unknown version rejection
+    assert compute_snapshot_graph_digest(snap, digest_version="v1") == (ver, baseline_sha)
+    with pytest.raises(ValueError, match="Unsupported snapshot graph digest version"):
+        compute_snapshot_graph_digest(snap, digest_version="v99")
+
+    # SQLite CHECK constraint agrees with SUPPORTED_SNAPSHOT_GRAPH_DIGEST_VERSIONS
+    check_sql = " ".join(
+        str(c.sqltext)
+        for c in knowledge_metadata.tables["repository_snapshots"].constraints
+        if isinstance(c, CheckConstraint) and c.name == "ck_snapshots_graph_digest"
+    )
+    for supported_ver in SUPPORTED_SNAPSHOT_GRAPH_DIGEST_VERSIONS:
+        assert f"'{supported_ver}'" in check_sql
+
+
+def test_compute_snapshot_graph_digest_v1_golden_contract(monkeypatch: pytest.MonkeyPatch):
+    """Frozen v1 projection matches golden digest across all models without calling model_dump."""
+    fp = "a" * 64
+    csha = "b" * 40
+    fact_prov = FactProvenance(
+        source_file="app/core.py",
+        start_line=1,
+        end_line=10,
+        extraction_method="ast",
+        commit_sha=csha,
+        scanner_version="0.1.0",
+    )
+    inf_prov = InferenceProvenance(
+        rule="framework_import",
+        supporting_fact_ids=["mod:app/core.py"],
+        confidence="high",
+        commit_sha=csha,
+        scanner_version="0.1.0",
+    )
+    snap = RepositorySnapshot(
+        id=f"snap:repo:demo:{csha}:{fp}:1.0.0:0.1.0",
+        schema_version="1.0.0",
+        scanner_version="0.1.0",
+        commit_sha=csha,
+        content_fingerprint=fp,
+        repository=RepositoryEntity(
+            id="repo:demo",
+            name="demo",
+            root_path="/repo/demo",
+            language_stats=[LanguageStat(language="python", file_count=2, total_bytes=120)],
+            remote_url="https://example.com/demo.git",
+            default_branch="main",
+            commit_sha=csha,
+            provenance=fact_prov,
+        ),
+        directories=[
+            DirectoryEntity(
+                id="dir:app",
+                repo_id="repo:demo",
+                path="app",
+                name="app",
+                parent_dir_id=None,
+                role_hint=inf_prov,
+                provenance=fact_prov,
+            )
+        ],
+        configurations=[
+            ConfigurationEntity(
+                id="cfg:pyproject.toml",
+                repo_id="repo:demo",
+                file_path="pyproject.toml",
+                file_type="pyproject",
+                project_name="demo",
+                project_version="0.1.0",
+                requires_python=">=3.11",
+                metadata={"tool": {"pytest": {"minversion": 8}}, "tags": ["api", None, True]},
+                provenance=fact_prov,
+            )
+        ],
+        dependencies=[
+            DependencyEntity(
+                id="dep:fastapi",
+                repo_id="repo:demo",
+                normalized_name="fastapi",
+                ecosystem="python",
+                specifiers=[
+                    DependencySpecifier(
+                        source_file="pyproject.toml",
+                        group="main",
+                        specifier=">=0.110",
+                    )
+                ],
+                known_import_roots=["fastapi"],
+                provenance=fact_prov,
+            )
+        ],
+        frameworks=[
+            FrameworkEntity(
+                id="fw:fastapi",
+                repo_id="repo:demo",
+                name="FastAPI",
+                category="web",
+                provenance=inf_prov,
+            )
+        ],
+        modules=[
+            ModuleEntity(
+                id="mod:app/core.py",
+                repo_id="repo:demo",
+                file_path="app/core.py",
+                module_name="app.core",
+                language="python",
+                size_bytes=80,
+                is_test_file=False,
+                line_count=5,
+                docstring="Core module",
+                parse_error=None,
+                directory_id="dir:app",
+                test_framework=None,
+                import_observations=[
+                    ImportObservation(
+                        id="obs:1",
+                        module="fastapi",
+                        bindings=[
+                            ImportBinding(
+                                binding_ordinal=0,
+                                imported_name="FastAPI",
+                                local_alias="App",
+                            )
+                        ],
+                        is_from_import=True,
+                        level=0,
+                        line_number=1,
+                        provenance=fact_prov,
+                    )
+                ],
+                provenance=fact_prov,
+            ),
+            ModuleEntity(
+                id="mod:tests/test_core.py",
+                repo_id="repo:demo",
+                file_path="tests/test_core.py",
+                module_name="tests.test_core",
+                language="python",
+                size_bytes=40,
+                is_test_file=True,
+                line_count=3,
+                docstring=None,
+                parse_error=None,
+                directory_id=None,
+                test_framework="pytest",
+                import_observations=[],
+                provenance=fact_prov,
+            ),
+        ],
+        symbols=[
+            SymbolEntity(
+                id="sym:app.core.fn",
+                repo_id="repo:demo",
+                module_id="mod:app/core.py",
+                kind="function",
+                name="fn",
+                qualified_name="app.core.fn",
+                start_line=3,
+                end_line=5,
+                parent_symbol_id=None,
+                signature="def fn(x: int) -> int",
+                parameters=["x"],
+                return_annotation="int",
+                is_async=False,
+                bases=[],
+                decorators=["dec"],
+                docstring=None,
+                roles=[],
+                provenance=fact_prov,
+            )
+        ],
+        file_inventory=[
+            DiscoveredFile(
+                path="app/core.py",
+                size_bytes=80,
+                extension=".py",
+                language="python",
+                is_binary=False,
+                is_test_file=False,
+                skipped_reason=None,
+            ),
+            DiscoveredFile(
+                path="tests/test_core.py",
+                size_bytes=40,
+                extension=".py",
+                language="python",
+                is_binary=False,
+                is_test_file=True,
+                skipped_reason=None,
+            ),
+        ],
+        file_fingerprints=[
+            FileFingerprint(
+                file_path="app/core.py",
+                size_bytes=80,
+                content_status="hashed",
+                file_sha256=fp,
+            ),
+            FileFingerprint(
+                file_path="tests/test_core.py",
+                size_bytes=40,
+                content_status="hashed",
+                file_sha256="c" * 64,
+            ),
+        ],
+        import_resolutions=[
+            ImportResolution(
+                resolution_id="res:obs:1:0",
+                observation_id="obs:1",
+                binding_ordinal=0,
+                imported_name="FastAPI",
+                local_name="FastAPI",
+                local_alias="App",
+                target_kind="external_dependency",
+                target_id="dep:fastapi",
+                resolved_symbol_id=None,
+                candidate_target_ids=[],
+                resolved_module_name=None,
+                unresolved_reason=None,
+                provenance=inf_prov,
+            )
+        ],
+        edges=[
+            KnowledgeEdge(
+                id="edge:imports:1",
+                source_id="mod:app/core.py",
+                target_id="dep:fastapi",
+                relation_type="IMPORTS",
+                metadata={
+                    "observation_id": "obs:1",
+                    "line_number": 1,
+                    "is_from_import": True,
+                    "level": 0,
+                    "bindings": [
+                        {
+                            "binding_ordinal": 0,
+                            "imported_name": "FastAPI",
+                            "local_name": "FastAPI",
+                            "local_alias": "App",
+                        }
+                    ],
+                },
+                provenance=inf_prov,
+            ),
+            KnowledgeEdge(
+                id="edge:tests:1",
+                source_id="mod:tests/test_core.py",
+                target_id="mod:app/core.py",
+                relation_type="TESTS",
+                metadata={
+                    "evidence_records": [
+                        TestEvidenceRecord(
+                            evidence_type="import_only",
+                            import_observation_id="obs:1",
+                            rule="direct_import",
+                            confidence="medium",
+                            supporting_fact_ids=["mod:tests/test_core.py"],
+                        )
+                    ]
+                },
+                provenance=inf_prov,
+            ),
+        ],
+    )
+
+    def _forbid_model_dump(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("v1 graph digest must use explicit field projections, not model_dump")
+
+    monkeypatch.setattr(BaseModel, "model_dump", _forbid_model_dump)
+    ver, sha = compute_snapshot_graph_digest(snap, digest_version="v1")
+    assert ver == "v1"
+    assert sha == "a76cb460cee39b45d40489585074ae7c20d162f341b0269f69bdce9bdd4831fc"

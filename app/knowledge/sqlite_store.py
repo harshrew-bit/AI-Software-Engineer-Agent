@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import threading
 from contextlib import asynccontextmanager
@@ -16,7 +17,7 @@ from weakref import WeakSet
 
 import sqlalchemy.exc
 from pydantic import BaseModel, ValidationError
-from sqlalchemy import Engine, Table, delete, event, insert, select, text
+from sqlalchemy import Engine, Table, delete, event, func, insert, select, text
 from sqlalchemy.engine import URL, make_url
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
 
@@ -30,7 +31,10 @@ from app.knowledge.db_schema import (
     repository_snapshots_table,
 )
 from app.knowledge.hashing import (
+    SNAPSHOT_GRAPH_DIGEST_VERSION,
+    SUPPORTED_SNAPSHOT_GRAPH_DIGEST_VERSIONS,
     FactEntity,
+    compute_snapshot_graph_digest,
     fact_hash,
     import_observation_hash,
     inference_hash,
@@ -43,11 +47,13 @@ from app.knowledge.schema import (
     FrameworkEntity,
     ImportObservation,
     ImportResolution,
+    InferenceProvenance,
     KnowledgeEdge,
     ModuleEntity,
     RepositoryEntity,
     RepositorySnapshot,
     SymbolEntity,
+    TestEvidenceRecord,
 )
 from app.knowledge.validator import validate_repository_snapshot
 from app.repository_scanner.models import DiscoveredFile
@@ -55,6 +61,7 @@ from app.repository_scanner.models import DiscoveredFile
 DEFAULT_KNOWLEDGE_DATABASE_URL = "sqlite+aiosqlite:///./data/knowledge.db"
 _INSERT_BATCH_SIZE = 500
 _SQLITE_BUSY_TIMEOUT_MS = 5000
+_SHA256_64_RE = re.compile(r"^[0-9a-f]{64}$")
 
 _SQLITE_CONSTRAINT_PRIMARYKEY = getattr(sqlite3, "SQLITE_CONSTRAINT_PRIMARYKEY", 1555)
 _SQLITE_CONSTRAINT_UNIQUE = getattr(sqlite3, "SQLITE_CONSTRAINT_UNIQUE", 2067)
@@ -112,6 +119,43 @@ class SnapshotSummary:
     schema_version: str
     scanner_version: str
     created_at: datetime
+    graph_digest_version: Optional[str] = None
+    graph_sha256: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class ModuleImportLink:
+    """Resolved internal Module or external Dependency target linked by an IMPORTS edge."""
+
+    edge: KnowledgeEdge
+    target_entity_type: Literal["Module", "Dependency"]
+    target_module: Optional[ModuleEntity]
+    target_dependency: Optional[DependencyEntity]
+
+
+@dataclass(frozen=True)
+class RelatedTestMatch:
+    """Resolved TESTS edge linking a test symbol/module to a target module or symbol."""
+
+    edge: KnowledgeEdge
+    test_symbol: SymbolEntity
+    test_module: ModuleEntity
+    test_file_path: str
+    target_entity: Union[ModuleEntity, SymbolEntity]
+    target_entity_type: Literal["Module", "Symbol"]
+    target_file_path: str
+    target_qualified_name: Optional[str]
+    confidence: Literal["high", "medium", "low"]
+    evidence_records: Tuple[TestEvidenceRecord, ...]
+
+
+@dataclass(frozen=True)
+class ImportResolutionRecord:
+    """Persisted ImportResolution paired with its owning source module identity."""
+
+    source_module_id: str
+    source_file_path: str
+    resolution: ImportResolution
 
 
 @dataclass(frozen=True)
@@ -310,6 +354,161 @@ def _is_snapshot_pk_conflict(exc: sqlalchemy.exc.IntegrityError) -> bool:
     return "repository_snapshots.id" in str(orig)
 
 
+def _validate_pagination(limit: int, *, offset: int = 0) -> None:
+    """Validate non-negative integer limit and offset arguments."""
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
+        raise ValueError(f"limit must be >= 0, got {limit!r}")
+    if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+        raise ValueError(f"offset must be >= 0, got {offset!r}")
+
+
+def _unicode_prefix_upper_bound(prefix: str) -> Optional[str]:
+    """Compute strict binary UTF-8 / Unicode lexicographic upper bound for prefix range queries.
+
+    Returns None when no finite strict upper bound exists (empty prefix or all U+10FFFF).
+    """
+    for ch in prefix:
+        code = ord(ch)
+        if 0xD800 <= code <= 0xDFFF:
+            raise ValueError(
+                f"qualified_name_prefix cannot contain UTF-16 surrogate code point U+{code:04X}"
+            )
+    if not prefix:
+        return None
+    for idx in range(len(prefix) - 1, -1, -1):
+        code = ord(prefix[idx])
+        if code < 0x10FFFF:
+            next_code = 0xE000 if code == 0xD7FF else code + 1
+            return f"{prefix[:idx]}{chr(next_code)}"
+    return None
+
+
+def _deserialize_node_row(
+    *,
+    snapshot_id: str,
+    entity_type: Any,
+    entity_id: Any,
+    file_path: Any,
+    qualified_name: Any,
+    payload_json: Any,
+    expected_types: Optional[Sequence[str]] = None,
+) -> KnowledgeNodeEntity:
+    """Deserialize a knowledge_nodes row payload and verify indexed node columns."""
+    if not isinstance(entity_type, str) or entity_type not in _ENTITY_MODEL_BY_TYPE:
+        raise SnapshotPersistenceError(
+            f"Unknown entity_type {entity_type!r} in knowledge_nodes for snapshot '{snapshot_id}'"
+        )
+    if expected_types is not None and entity_type not in expected_types:
+        raise SnapshotPersistenceError(
+            f"Unexpected entity_type {entity_type!r} for node '{entity_id}' in snapshot '{snapshot_id}'; "
+            f"expected one of {tuple(expected_types)!r}"
+        )
+    model_cls = _ENTITY_MODEL_BY_TYPE[entity_type]
+    try:
+        entity: KnowledgeNodeEntity = model_cls.model_validate_json(payload_json)  # type: ignore[assignment]
+    except (ValidationError, json.JSONDecodeError, ValueError, TypeError) as exc:
+        raise SnapshotPersistenceError(
+            f"Invalid payload_json for {entity_type} '{entity_id}' in snapshot '{snapshot_id}': {exc}"
+        ) from exc
+
+    if entity.id != entity_id:
+        raise SnapshotPersistenceError(
+            f"knowledge_nodes.entity_id {entity_id!r} != payload id {entity.id!r}"
+        )
+    if isinstance(entity, ModuleEntity):
+        if file_path != entity.file_path or qualified_name != entity.module_name:
+            raise SnapshotPersistenceError(
+                f"knowledge_nodes indexed columns mismatch ModuleEntity '{entity.id}' in snapshot '{snapshot_id}'"
+            )
+    elif isinstance(entity, SymbolEntity):
+        if qualified_name != entity.qualified_name or not file_path:
+            raise SnapshotPersistenceError(
+                f"knowledge_nodes indexed columns mismatch SymbolEntity '{entity.id}' in snapshot '{snapshot_id}'"
+            )
+    elif isinstance(entity, ConfigurationEntity):
+        if file_path != entity.file_path or qualified_name is not None:
+            raise SnapshotPersistenceError(
+                f"knowledge_nodes indexed columns mismatch ConfigurationEntity '{entity.id}' in snapshot '{snapshot_id}'"
+            )
+    elif isinstance(entity, (DependencyEntity, FrameworkEntity)):
+        if file_path is not None or qualified_name is not None:
+            raise SnapshotPersistenceError(
+                f"knowledge_nodes indexed columns mismatch {entity_type} '{entity.id}' in snapshot '{snapshot_id}'"
+            )
+    return entity
+
+
+def _deserialize_edge_row(
+    *,
+    snapshot_id: str,
+    edge_id: Any,
+    relation_type: Any,
+    source_id: Any,
+    target_id: Any,
+    origin: Any,
+    payload_json: Any,
+) -> KnowledgeEdge:
+    """Deserialize a knowledge_edges row payload and verify indexed edge columns."""
+    try:
+        edge = KnowledgeEdge.model_validate_json(payload_json)
+    except (ValidationError, json.JSONDecodeError, ValueError, TypeError) as exc:
+        raise SnapshotPersistenceError(
+            f"Invalid knowledge_edges payload_json for edge '{edge_id}' in snapshot '{snapshot_id}': {exc}"
+        ) from exc
+    if (
+        edge.id != edge_id
+        or edge.relation_type != relation_type
+        or edge.source_id != source_id
+        or edge.target_id != target_id
+        or edge.provenance.category != origin
+    ):
+        raise SnapshotPersistenceError(
+            f"knowledge_edges indexed columns mismatch payload for edge '{edge_id}' "
+            f"in snapshot '{snapshot_id}'"
+        )
+    return edge
+
+
+def _deserialize_resolution_row(
+    *,
+    snapshot_id: str,
+    resolution_id: Any,
+    observation_id: Any,
+    binding_ordinal: Any,
+    imported_name: Any,
+    local_name: Any,
+    local_alias: Any,
+    target_kind: Any,
+    target_id: Any,
+    resolved_symbol_id: Any,
+    payload_json: Any,
+) -> ImportResolution:
+    """Deserialize an import_resolutions row payload and verify indexed columns."""
+    try:
+        res = ImportResolution.model_validate_json(payload_json)
+    except (ValidationError, json.JSONDecodeError, ValueError, TypeError) as exc:
+        raise SnapshotPersistenceError(
+            f"Invalid import_resolutions payload_json for resolution '{resolution_id}' "
+            f"in snapshot '{snapshot_id}': {exc}"
+        ) from exc
+    if (
+        res.resolution_id != resolution_id
+        or res.observation_id != observation_id
+        or res.binding_ordinal != binding_ordinal
+        or res.imported_name != imported_name
+        or res.local_name != local_name
+        or res.local_alias != local_alias
+        or res.target_kind != target_kind
+        or res.target_id != target_id
+        or res.resolved_symbol_id != resolved_symbol_id
+    ):
+        raise SnapshotPersistenceError(
+            f"import_resolutions indexed columns mismatch payload for resolution '{resolution_id}' "
+            f"in snapshot '{snapshot_id}'"
+        )
+    return res
+
+
 def _node_indexed_fields(
     entity: KnowledgeNodeEntity,
     mod_by_id: Mapping[str, ModuleEntity],
@@ -340,8 +539,44 @@ def _node_indexed_fields(
     )
 
 
+def _validate_graph_digest_columns(
+    digest_version: Any,
+    graph_sha256: Any,
+    *,
+    allow_none: bool,
+    snapshot_id: str,
+) -> Tuple[Optional[str], Optional[str]]:
+    """Enforce graph_digest_version/graph_sha256 pairing invariant on both new and migrated DBs."""
+    if digest_version is None and graph_sha256 is None:
+        if allow_none:
+            return None, None
+        raise SnapshotPersistenceError(
+            f"Snapshot '{snapshot_id}' is missing required graph_sha256 integrity digest"
+        )
+    if digest_version is None or graph_sha256 is None:
+        raise SnapshotPersistenceError(
+            f"Snapshot '{snapshot_id}' has inconsistent graph digest columns: "
+            f"graph_digest_version={digest_version!r}, graph_sha256={graph_sha256!r}"
+        )
+    if digest_version not in SUPPORTED_SNAPSHOT_GRAPH_DIGEST_VERSIONS:
+        raise SnapshotPersistenceError(
+            f"Unsupported graph_digest_version {digest_version!r} for snapshot '{snapshot_id}'"
+        )
+    if not isinstance(graph_sha256, str) or not _SHA256_64_RE.fullmatch(graph_sha256):
+        raise SnapshotPersistenceError(
+            f"Invalid graph_sha256 {graph_sha256!r} for snapshot '{snapshot_id}'"
+        )
+    return digest_version, graph_sha256
+
+
 def _summary_from_row(row: Mapping[str, Any]) -> SnapshotSummary:
     """Build a UTC-normalized SnapshotSummary from a repository_snapshots row mapping."""
+    digest_version, graph_sha256 = _validate_graph_digest_columns(
+        row["graph_digest_version"],
+        row["graph_sha256"],
+        allow_none=True,
+        snapshot_id=row["id"],
+    )
     return SnapshotSummary(
         id=row["id"],
         repo_id=row["repo_id"],
@@ -350,6 +585,8 @@ def _summary_from_row(row: Mapping[str, Any]) -> SnapshotSummary:
         schema_version=row["schema_version"],
         scanner_version=row["scanner_version"],
         created_at=_normalize_utc_datetime(row["created_at"]),
+        graph_digest_version=digest_version,
+        graph_sha256=graph_sha256,
     )
 
 
@@ -531,6 +768,22 @@ class SQLiteKnowledgeStore:
                         )
             async with conn.begin():
                 await conn.run_sync(knowledge_metadata.create_all)
+                await self._migrate_repository_snapshots_columns(conn)
+
+    async def _migrate_repository_snapshots_columns(self, conn: AsyncConnection) -> None:
+        """Idempotently add M2F.2 nullable digest columns to legacy repository_snapshots tables."""
+        table_info_rows = (
+            await conn.execute(text("PRAGMA table_info(repository_snapshots)"))
+        ).mappings().all()
+        existing_cols = {str(row["name"]) for row in table_info_rows}
+        if "graph_digest_version" not in existing_cols:
+            await conn.execute(
+                text("ALTER TABLE repository_snapshots ADD COLUMN graph_digest_version TEXT")
+            )
+        if "graph_sha256" not in existing_cols:
+            await conn.execute(
+                text("ALTER TABLE repository_snapshots ADD COLUMN graph_sha256 TEXT")
+            )
 
     async def dispose(self) -> None:
         """Dispose internally owned AsyncEngine; no-op for externally supplied engines."""
@@ -745,6 +998,13 @@ class SQLiteKnowledgeStore:
             edge_rows,
             resolution_rows,
         ) = self._prepare_snapshot_rows(snapshot)
+        digest_version, graph_sha256 = compute_snapshot_graph_digest(snapshot)
+        _validate_graph_digest_columns(
+            digest_version,
+            graph_sha256,
+            allow_none=False,
+            snapshot_id=snapshot.id,
+        )
 
         async with self._write_tx(conn) as tx_conn:
             existing_row = (
@@ -761,12 +1021,32 @@ class SQLiteKnowledgeStore:
                         f"Snapshot '{snapshot.id}' already exists in repository_snapshots"
                     )
                 if on_conflict == "ignore":
+                    existing_digest_ver, existing_graph_sha = _validate_graph_digest_columns(
+                        existing_row["graph_digest_version"],
+                        existing_row["graph_sha256"],
+                        allow_none=True,
+                        snapshot_id=snapshot.id,
+                    )
+                    expected_existing_sha: Optional[str] = None
+                    if existing_graph_sha is not None:
+                        assert existing_digest_ver is not None
+                        if existing_digest_ver == digest_version:
+                            expected_existing_sha = graph_sha256
+                        else:
+                            _, expected_existing_sha = compute_snapshot_graph_digest(
+                                snapshot,
+                                digest_version=existing_digest_ver,
+                            )
                     if (
                         existing_row["repo_id"] != snapshot.repository.id
                         or existing_row["commit_sha"] != snapshot.commit_sha
                         or existing_row["content_fingerprint"] != snapshot.content_fingerprint
                         or existing_row["schema_version"] != snapshot.schema_version
                         or existing_row["scanner_version"] != snapshot.scanner_version
+                        or (
+                            existing_graph_sha is not None
+                            and existing_graph_sha != expected_existing_sha
+                        )
                     ):
                         raise SnapshotPersistenceError(
                             f"Snapshot '{snapshot.id}' already exists with different envelope metadata"
@@ -806,6 +1086,8 @@ class SQLiteKnowledgeStore:
                         "content_fingerprint": snapshot.content_fingerprint,
                         "schema_version": snapshot.schema_version,
                         "scanner_version": snapshot.scanner_version,
+                        "graph_digest_version": digest_version,
+                        "graph_sha256": graph_sha256,
                         "created_at": created_at,
                     },
                 )
@@ -837,6 +1119,8 @@ class SQLiteKnowledgeStore:
                 schema_version=snapshot.schema_version,
                 scanner_version=snapshot.scanner_version,
                 created_at=created_at,
+                graph_digest_version=digest_version,
+                graph_sha256=graph_sha256,
             )
 
     def _reconstruct_snapshot(
@@ -1069,9 +1353,10 @@ class SQLiteKnowledgeStore:
         snapshot_id: str,
         *,
         validate: bool = True,
+        require_graph_digest: bool = False,
         conn: Optional[AsyncConnection] = None,
     ) -> Optional[RepositorySnapshot]:
-        """Load, verify columns/hashes, reconstruct, and optionally validate a RepositorySnapshot."""
+        """Load, verify columns/hashes/graph_sha256, reconstruct, and optionally validate a snapshot."""
         async with self._read_conn(conn) as read_conn:
             snapshot_row = (
                 await read_conn.execute(
@@ -1137,9 +1422,905 @@ class SQLiteKnowledgeStore:
             edge_rows,
             resolution_rows,
         )
+        stored_digest_version, stored_graph_sha256 = _validate_graph_digest_columns(
+            snapshot_row["graph_digest_version"],
+            snapshot_row["graph_sha256"],
+            allow_none=not require_graph_digest,
+            snapshot_id=snapshot_id,
+        )
         if validate:
             validate_repository_snapshot(snapshot, raise_on_error=True)
+        if stored_graph_sha256 is not None:
+            assert stored_digest_version is not None
+            _, actual_graph_sha256 = compute_snapshot_graph_digest(
+                snapshot,
+                digest_version=stored_digest_version,
+            )
+            if actual_graph_sha256 != stored_graph_sha256:
+                raise SnapshotPersistenceError(
+                    f"Snapshot '{snapshot_id}' failed graph_sha256 integrity verification"
+                )
         return snapshot
+
+    async def get_snapshot_summary(
+        self,
+        snapshot_id: str,
+        *,
+        conn: Optional[AsyncConnection] = None,
+    ) -> Optional[SnapshotSummary]:
+        """Return SnapshotSummary metadata for snapshot_id, or None if not found."""
+        stmt = select(repository_snapshots_table).where(
+            repository_snapshots_table.c.id == snapshot_id
+        )
+        async with self._read_conn(conn) as read_conn:
+            row = (await read_conn.execute(stmt)).mappings().one_or_none()
+        if row is None:
+            return None
+        return _summary_from_row(row)
+
+    async def get_module_by_path(
+        self,
+        snapshot_id: str,
+        file_path: str,
+        *,
+        conn: Optional[AsyncConnection] = None,
+    ) -> Optional[ModuleEntity]:
+        """Look up a persisted ModuleEntity by (snapshot_id, file_path) via ix_nodes_type_path."""
+        async with self._read_conn(conn) as read_conn:
+            rows = await self._fetch_module_rows_by_path(read_conn, snapshot_id, file_path)
+        if not rows:
+            return None
+        if len(rows) > 1:
+            raise SnapshotPersistenceError(
+                f"Multiple Module nodes found for file_path {file_path!r} in snapshot '{snapshot_id}'"
+            )
+        row = rows[0]
+        entity = _deserialize_node_row(
+            snapshot_id=snapshot_id,
+            entity_type=row["entity_type"],
+            entity_id=row["entity_id"],
+            file_path=row["file_path"],
+            qualified_name=row["qualified_name"],
+            payload_json=row["payload_json"],
+            expected_types=("Module",),
+        )
+        assert isinstance(entity, ModuleEntity)
+        return entity
+
+    async def _fetch_module_rows_by_path(
+        self,
+        read_conn: AsyncConnection,
+        snapshot_id: str,
+        file_path: str,
+    ) -> Sequence[Mapping[str, Any]]:
+        """Execute indexed Module lookup on ix_nodes_type_path."""
+        stmt = select(knowledge_nodes_table).where(
+            knowledge_nodes_table.c.snapshot_id == snapshot_id,
+            knowledge_nodes_table.c.entity_type == "Module",
+            knowledge_nodes_table.c.file_path == file_path,
+        )
+        return (await read_conn.execute(stmt)).mappings().all()
+
+    async def list_modules(
+        self,
+        snapshot_id: str,
+        *,
+        test_only: Optional[bool] = None,
+        limit: int = 200,
+        offset: int = 0,
+        conn: Optional[AsyncConnection] = None,
+    ) -> List[ModuleEntity]:
+        """List persisted ModuleEntity records in ordinal order with SQL-side test filtering."""
+        _validate_pagination(limit, offset=offset)
+        stmt = select(knowledge_nodes_table).where(
+            knowledge_nodes_table.c.snapshot_id == snapshot_id,
+            knowledge_nodes_table.c.entity_type == "Module",
+        )
+        if test_only is not None:
+            stmt = stmt.where(
+                func.json_extract(knowledge_nodes_table.c.payload_json, "$.is_test_file")
+                == (1 if test_only else 0)
+            )
+        stmt = (
+            stmt.order_by(knowledge_nodes_table.c.ordinal.asc())
+            .limit(limit)
+            .offset(offset)
+        )
+
+        async with self._read_conn(conn) as read_conn:
+            if limit == 0:
+                return []
+            rows = (await read_conn.execute(stmt)).mappings().all()
+
+        modules: List[ModuleEntity] = []
+        for row in rows:
+            entity = _deserialize_node_row(
+                snapshot_id=snapshot_id,
+                entity_type=row["entity_type"],
+                entity_id=row["entity_id"],
+                file_path=row["file_path"],
+                qualified_name=row["qualified_name"],
+                payload_json=row["payload_json"],
+                expected_types=("Module",),
+            )
+            assert isinstance(entity, ModuleEntity)
+            modules.append(entity)
+        return modules
+
+    async def find_symbols(
+        self,
+        snapshot_id: str,
+        *,
+        file_path: Optional[str] = None,
+        qualified_name: Optional[str] = None,
+        qualified_name_prefix: Optional[str] = None,
+        limit: int = 200,
+        offset: int = 0,
+        conn: Optional[AsyncConnection] = None,
+    ) -> List[SymbolEntity]:
+        """Query SymbolEntity nodes using indexed path or qualified_name exact/prefix lookups."""
+        _validate_pagination(limit, offset=offset)
+        if qualified_name is not None and qualified_name_prefix is not None:
+            raise ValueError(
+                "Specify at most one of 'qualified_name' or 'qualified_name_prefix'"
+            )
+
+        kn = knowledge_nodes_table
+        if qualified_name is not None:
+            # Materialize ix_nodes_type_qname lookup so ORDER BY ordinal does not fall back to type_ordinal scan.
+            cte_stmt = select(kn).where(
+                kn.c.snapshot_id == snapshot_id,
+                kn.c.entity_type == "Symbol",
+                kn.c.qualified_name == qualified_name,
+            )
+            if file_path is not None:
+                cte_stmt = cte_stmt.where(kn.c.file_path == file_path)
+            matched_cte = cte_stmt.cte("matched_symbols_qname").prefix_with("MATERIALIZED")
+            stmt = (
+                select(matched_cte)
+                .order_by(matched_cte.c.ordinal.asc())
+                .limit(limit)
+                .offset(offset)
+            )
+        elif qualified_name_prefix is not None:
+            upper = _unicode_prefix_upper_bound(qualified_name_prefix)
+            stmt = select(kn).where(
+                kn.c.snapshot_id == snapshot_id,
+                kn.c.entity_type == "Symbol",
+                kn.c.qualified_name >= qualified_name_prefix,
+            )
+            if upper is not None:
+                stmt = stmt.where(kn.c.qualified_name < upper)
+            if file_path is not None:
+                stmt = stmt.where(kn.c.file_path == file_path)
+            stmt = (
+                stmt.order_by(kn.c.qualified_name.asc(), kn.c.ordinal.asc())
+                .limit(limit)
+                .offset(offset)
+            )
+        elif file_path is not None:
+            # Materialize ix_nodes_type_path lookup so ORDER BY ordinal preserves path index access.
+            path_cte = (
+                select(kn)
+                .where(
+                    kn.c.snapshot_id == snapshot_id,
+                    kn.c.entity_type == "Symbol",
+                    kn.c.file_path == file_path,
+                )
+                .cte("matched_symbols_path")
+                .prefix_with("MATERIALIZED")
+            )
+            stmt = (
+                select(path_cte)
+                .order_by(path_cte.c.ordinal.asc())
+                .limit(limit)
+                .offset(offset)
+            )
+        else:
+            stmt = (
+                select(kn)
+                .where(
+                    kn.c.snapshot_id == snapshot_id,
+                    kn.c.entity_type == "Symbol",
+                )
+                .order_by(kn.c.ordinal.asc())
+                .limit(limit)
+                .offset(offset)
+            )
+
+        async with self._read_conn(conn) as read_conn:
+            if limit == 0:
+                return []
+            rows = (await read_conn.execute(stmt)).mappings().all()
+
+        symbols: List[SymbolEntity] = []
+        for row in rows:
+            entity = _deserialize_node_row(
+                snapshot_id=snapshot_id,
+                entity_type=row["entity_type"],
+                entity_id=row["entity_id"],
+                file_path=row["file_path"],
+                qualified_name=row["qualified_name"],
+                payload_json=row["payload_json"],
+                expected_types=("Symbol",),
+            )
+            assert isinstance(entity, SymbolEntity)
+            symbols.append(entity)
+        return symbols
+
+    async def get_module_direct_imports(
+        self,
+        snapshot_id: str,
+        file_path: str,
+        *,
+        include_external: bool = True,
+        limit: int = 200,
+        conn: Optional[AsyncConnection] = None,
+    ) -> List[ModuleImportLink]:
+        """Return outgoing IMPORTS edges and resolved Module/Dependency targets for file_path."""
+        _validate_pagination(limit)
+        async with self._read_conn(conn) as read_conn:
+            mod_rows = await self._fetch_module_rows_by_path(read_conn, snapshot_id, file_path)
+            if not mod_rows:
+                return []
+            if len(mod_rows) > 1:
+                raise SnapshotPersistenceError(
+                    f"Multiple Module nodes found for file_path {file_path!r} in snapshot '{snapshot_id}'"
+                )
+            source_mod_row = mod_rows[0]
+            _deserialize_node_row(
+                snapshot_id=snapshot_id,
+                entity_type=source_mod_row["entity_type"],
+                entity_id=source_mod_row["entity_id"],
+                file_path=source_mod_row["file_path"],
+                qualified_name=source_mod_row["qualified_name"],
+                payload_json=source_mod_row["payload_json"],
+                expected_types=("Module",),
+            )
+            if limit == 0:
+                return []
+
+            e = knowledge_edges_table.alias("e")
+            t = knowledge_nodes_table.alias("t")
+            # Materialize ix_edges_source lookup so PK order on edge_id does not trigger full-snapshot scan.
+            imp_edges_cte = (
+                select(
+                    e.c.snapshot_id,
+                    e.c.edge_id,
+                    e.c.relation_type,
+                    e.c.source_id,
+                    e.c.target_id,
+                    e.c.origin,
+                    e.c.payload_json,
+                )
+                .where(
+                    e.c.snapshot_id == snapshot_id,
+                    e.c.source_id == source_mod_row["entity_id"],
+                    e.c.relation_type == "IMPORTS",
+                )
+                .cte("direct_import_edges")
+                .prefix_with("MATERIALIZED")
+            )
+            stmt = (
+                select(
+                    imp_edges_cte.c.edge_id.label("edge_id"),
+                    imp_edges_cte.c.relation_type.label("edge_relation_type"),
+                    imp_edges_cte.c.source_id.label("edge_source_id"),
+                    imp_edges_cte.c.target_id.label("edge_target_id"),
+                    imp_edges_cte.c.origin.label("edge_origin"),
+                    imp_edges_cte.c.payload_json.label("edge_payload_json"),
+                    t.c.entity_id.label("target_entity_id"),
+                    t.c.entity_type.label("target_entity_type"),
+                    t.c.file_path.label("target_file_path"),
+                    t.c.qualified_name.label("target_qualified_name"),
+                    t.c.payload_json.label("target_payload_json"),
+                )
+                .select_from(
+                    imp_edges_cte.outerjoin(
+                        t,
+                        (t.c.snapshot_id == imp_edges_cte.c.snapshot_id)
+                        & (t.c.entity_id == imp_edges_cte.c.target_id),
+                    )
+                )
+            )
+            if not include_external:
+                stmt = stmt.where(
+                    t.c.entity_id.is_(None) | (t.c.entity_type != "Dependency")
+                )
+            stmt = stmt.order_by(imp_edges_cte.c.edge_id.asc()).limit(limit)
+            rows = (await read_conn.execute(stmt)).mappings().all()
+
+        links: List[ModuleImportLink] = []
+        for row in rows:
+            edge = _deserialize_edge_row(
+                snapshot_id=snapshot_id,
+                edge_id=row["edge_id"],
+                relation_type=row["edge_relation_type"],
+                source_id=row["edge_source_id"],
+                target_id=row["edge_target_id"],
+                origin=row["edge_origin"],
+                payload_json=row["edge_payload_json"],
+            )
+            if edge.relation_type != "IMPORTS":
+                raise SnapshotPersistenceError(
+                    f"Expected IMPORTS edge for '{edge.id}' in snapshot '{snapshot_id}'"
+                )
+            if row["target_entity_id"] is None:
+                raise SnapshotPersistenceError(
+                    f"Dangling IMPORTS edge '{edge.id}' target '{edge.target_id}' in snapshot '{snapshot_id}'"
+                )
+            target_entity = _deserialize_node_row(
+                snapshot_id=snapshot_id,
+                entity_type=row["target_entity_type"],
+                entity_id=row["target_entity_id"],
+                file_path=row["target_file_path"],
+                qualified_name=row["target_qualified_name"],
+                payload_json=row["target_payload_json"],
+                expected_types=("Module", "Dependency"),
+            )
+            if isinstance(target_entity, ModuleEntity):
+                links.append(
+                    ModuleImportLink(
+                        edge=edge,
+                        target_entity_type="Module",
+                        target_module=target_entity,
+                        target_dependency=None,
+                    )
+                )
+            else:
+                assert isinstance(target_entity, DependencyEntity)
+                links.append(
+                    ModuleImportLink(
+                        edge=edge,
+                        target_entity_type="Dependency",
+                        target_module=None,
+                        target_dependency=target_entity,
+                    )
+                )
+        return links
+
+    async def get_module_reverse_importers(
+        self,
+        snapshot_id: str,
+        file_path: str,
+        *,
+        limit: int = 200,
+        conn: Optional[AsyncConnection] = None,
+    ) -> List[ModuleEntity]:
+        """Return unique ModuleEntity importers targeting the module at file_path, ordered by ordinal."""
+        _validate_pagination(limit)
+        async with self._read_conn(conn) as read_conn:
+            mod_rows = await self._fetch_module_rows_by_path(read_conn, snapshot_id, file_path)
+            if not mod_rows:
+                return []
+            if len(mod_rows) > 1:
+                raise SnapshotPersistenceError(
+                    f"Multiple Module nodes found for file_path {file_path!r} in snapshot '{snapshot_id}'"
+                )
+            target_mod_row = mod_rows[0]
+            _deserialize_node_row(
+                snapshot_id=snapshot_id,
+                entity_type=target_mod_row["entity_type"],
+                entity_id=target_mod_row["entity_id"],
+                file_path=target_mod_row["file_path"],
+                qualified_name=target_mod_row["qualified_name"],
+                payload_json=target_mod_row["payload_json"],
+                expected_types=("Module",),
+            )
+            if limit == 0:
+                return []
+
+            e = knowledge_edges_table.alias("e")
+            s = knowledge_nodes_table.alias("s")
+            # Materialize ix_edges_target lookup so SQLite preserves edge-index access and returns full edge rows.
+            rev_edges_cte = (
+                select(
+                    e.c.snapshot_id,
+                    e.c.edge_id,
+                    e.c.relation_type,
+                    e.c.source_id,
+                    e.c.target_id,
+                    e.c.origin,
+                    e.c.payload_json,
+                )
+                .where(
+                    e.c.snapshot_id == snapshot_id,
+                    e.c.target_id == target_mod_row["entity_id"],
+                    e.c.relation_type == "IMPORTS",
+                )
+                .cte("rev_import_edges")
+                .prefix_with("MATERIALIZED")
+            )
+            stmt = (
+                select(
+                    rev_edges_cte.c.edge_id.label("edge_id"),
+                    rev_edges_cte.c.relation_type.label("edge_relation_type"),
+                    rev_edges_cte.c.source_id.label("edge_source_id"),
+                    rev_edges_cte.c.target_id.label("edge_target_id"),
+                    rev_edges_cte.c.origin.label("edge_origin"),
+                    rev_edges_cte.c.payload_json.label("edge_payload_json"),
+                    s.c.entity_id.label("entity_id"),
+                    s.c.entity_type.label("entity_type"),
+                    s.c.file_path.label("file_path"),
+                    s.c.qualified_name.label("qualified_name"),
+                    s.c.payload_json.label("payload_json"),
+                )
+                .select_from(
+                    rev_edges_cte.outerjoin(
+                        s,
+                        (s.c.snapshot_id == rev_edges_cte.c.snapshot_id)
+                        & (s.c.entity_id == rev_edges_cte.c.source_id),
+                    )
+                )
+                .order_by(s.c.ordinal.asc(), rev_edges_cte.c.edge_id.asc())
+            )
+            rows = (await read_conn.execute(stmt)).mappings().all()
+
+        importers: List[ModuleEntity] = []
+        seen_source_ids: set[str] = set()
+        for row in rows:
+            edge = _deserialize_edge_row(
+                snapshot_id=snapshot_id,
+                edge_id=row["edge_id"],
+                relation_type=row["edge_relation_type"],
+                source_id=row["edge_source_id"],
+                target_id=row["edge_target_id"],
+                origin=row["edge_origin"],
+                payload_json=row["edge_payload_json"],
+            )
+            if edge.relation_type != "IMPORTS":
+                raise SnapshotPersistenceError(
+                    f"Expected IMPORTS edge for '{edge.id}' in snapshot '{snapshot_id}'"
+                )
+            if edge.source_id in seen_source_ids or len(importers) >= limit:
+                continue
+            if row["entity_id"] is None:
+                raise SnapshotPersistenceError(
+                    f"Dangling IMPORTS source node '{edge.source_id}' in snapshot '{snapshot_id}'"
+                )
+            entity = _deserialize_node_row(
+                snapshot_id=snapshot_id,
+                entity_type=row["entity_type"],
+                entity_id=row["entity_id"],
+                file_path=row["file_path"],
+                qualified_name=row["qualified_name"],
+                payload_json=row["payload_json"],
+                expected_types=("Module",),
+            )
+            assert isinstance(entity, ModuleEntity)
+            seen_source_ids.add(edge.source_id)
+            importers.append(entity)
+        return importers
+
+    async def get_related_tests_for_file(
+        self,
+        snapshot_id: str,
+        file_path: str,
+        *,
+        limit: int = 200,
+        conn: Optional[AsyncConnection] = None,
+    ) -> List[RelatedTestMatch]:
+        """Return TESTS matches targeting either the module at file_path or symbols inside it."""
+        _validate_pagination(limit)
+        kn = knowledge_nodes_table
+        e = knowledge_edges_table.alias("e")
+        src = knowledge_nodes_table.alias("src")
+        src_mod = knowledge_nodes_table.alias("src_mod")
+
+        # Materialize target_nodes (ix_nodes_type_path) so it drives TESTS edges via ix_edges_target.
+        target_nodes_cte = (
+            select(
+                kn.c.snapshot_id,
+                kn.c.entity_id,
+                kn.c.entity_type,
+                kn.c.file_path,
+                kn.c.qualified_name,
+                kn.c.payload_json,
+            )
+            .where(
+                kn.c.snapshot_id == snapshot_id,
+                kn.c.entity_type.in_(("Module", "Symbol")),
+                kn.c.file_path == file_path,
+            )
+            .cte("target_nodes")
+            .prefix_with("MATERIALIZED")
+        )
+        stmt = (
+            select(
+                e.c.edge_id.label("edge_id"),
+                e.c.relation_type.label("edge_relation_type"),
+                e.c.source_id.label("edge_source_id"),
+                e.c.target_id.label("edge_target_id"),
+                e.c.origin.label("edge_origin"),
+                e.c.payload_json.label("edge_payload_json"),
+                target_nodes_cte.c.entity_id.label("target_entity_id"),
+                target_nodes_cte.c.entity_type.label("target_entity_type"),
+                target_nodes_cte.c.file_path.label("target_file_path"),
+                target_nodes_cte.c.qualified_name.label("target_qualified_name"),
+                target_nodes_cte.c.payload_json.label("target_payload_json"),
+                src.c.entity_id.label("src_entity_id"),
+                src.c.entity_type.label("src_entity_type"),
+                src.c.file_path.label("src_file_path"),
+                src.c.qualified_name.label("src_qualified_name"),
+                src.c.payload_json.label("src_payload_json"),
+                src_mod.c.entity_id.label("mod_entity_id"),
+                src_mod.c.entity_type.label("mod_entity_type"),
+                src_mod.c.file_path.label("mod_file_path"),
+                src_mod.c.qualified_name.label("mod_qualified_name"),
+                src_mod.c.payload_json.label("mod_payload_json"),
+            )
+            .select_from(
+                target_nodes_cte.join(
+                    e,
+                    (e.c.snapshot_id == target_nodes_cte.c.snapshot_id)
+                    & (e.c.target_id == target_nodes_cte.c.entity_id),
+                )
+                .outerjoin(
+                    src,
+                    (src.c.snapshot_id == e.c.snapshot_id)
+                    & (src.c.entity_id == e.c.source_id),
+                )
+                .outerjoin(
+                    src_mod,
+                    (src_mod.c.snapshot_id == src.c.snapshot_id)
+                    & (
+                        src_mod.c.entity_id
+                        == func.json_extract(src.c.payload_json, "$.module_id")
+                    ),
+                )
+            )
+            .where(e.c.relation_type == "TESTS")
+            .order_by(e.c.edge_id.asc())
+            .limit(limit)
+        )
+
+        async with self._read_conn(conn) as read_conn:
+            if limit == 0:
+                return []
+            rows = (await read_conn.execute(stmt)).mappings().all()
+
+        matches: List[RelatedTestMatch] = []
+        for row in rows:
+            edge = _deserialize_edge_row(
+                snapshot_id=snapshot_id,
+                edge_id=row["edge_id"],
+                relation_type=row["edge_relation_type"],
+                source_id=row["edge_source_id"],
+                target_id=row["edge_target_id"],
+                origin=row["edge_origin"],
+                payload_json=row["edge_payload_json"],
+            )
+            if edge.relation_type != "TESTS" or not isinstance(
+                edge.provenance, InferenceProvenance
+            ):
+                raise SnapshotPersistenceError(
+                    f"Invalid TESTS edge provenance for '{edge.id}' in snapshot '{snapshot_id}'"
+                )
+            raw_records = edge.metadata.get("evidence_records")
+            if not isinstance(raw_records, list) or not raw_records:
+                raise SnapshotPersistenceError(
+                    f"TESTS edge '{edge.id}' missing non-empty evidence_records in snapshot '{snapshot_id}'"
+                )
+            try:
+                evidence_records = tuple(
+                    rec
+                    if isinstance(rec, TestEvidenceRecord)
+                    else TestEvidenceRecord.model_validate(rec)
+                    for rec in raw_records
+                )
+            except (ValidationError, TypeError, ValueError) as exc:
+                raise SnapshotPersistenceError(
+                    f"TESTS edge '{edge.id}' has invalid TestEvidenceRecord in snapshot '{snapshot_id}': {exc}"
+                ) from exc
+
+            if row["src_entity_id"] is None:
+                raise SnapshotPersistenceError(
+                    f"Dangling TESTS edge '{edge.id}' source '{edge.source_id}' in snapshot '{snapshot_id}'"
+                )
+            test_symbol = _deserialize_node_row(
+                snapshot_id=snapshot_id,
+                entity_type=row["src_entity_type"],
+                entity_id=row["src_entity_id"],
+                file_path=row["src_file_path"],
+                qualified_name=row["src_qualified_name"],
+                payload_json=row["src_payload_json"],
+                expected_types=("Symbol",),
+            )
+            assert isinstance(test_symbol, SymbolEntity)
+
+            if row["mod_entity_id"] is None:
+                raise SnapshotPersistenceError(
+                    f"TESTS source symbol '{test_symbol.id}' references missing module '{test_symbol.module_id}' "
+                    f"in snapshot '{snapshot_id}'"
+                )
+            test_module = _deserialize_node_row(
+                snapshot_id=snapshot_id,
+                entity_type=row["mod_entity_type"],
+                entity_id=row["mod_entity_id"],
+                file_path=row["mod_file_path"],
+                qualified_name=row["mod_qualified_name"],
+                payload_json=row["mod_payload_json"],
+                expected_types=("Module",),
+            )
+            assert isinstance(test_module, ModuleEntity)
+
+            if test_symbol.module_id != test_module.id:
+                raise SnapshotPersistenceError(
+                    f"TESTS source symbol '{test_symbol.id}' module_id {test_symbol.module_id!r} != "
+                    f"test_module.id {test_module.id!r}"
+                )
+            if row["src_file_path"] != test_module.file_path:
+                raise SnapshotPersistenceError(
+                    f"TESTS source symbol '{test_symbol.id}' file_path {row['src_file_path']!r} != "
+                    f"test_module.file_path {test_module.file_path!r}"
+                )
+
+            target_entity = _deserialize_node_row(
+                snapshot_id=snapshot_id,
+                entity_type=row["target_entity_type"],
+                entity_id=row["target_entity_id"],
+                file_path=row["target_file_path"],
+                qualified_name=row["target_qualified_name"],
+                payload_json=row["target_payload_json"],
+                expected_types=("Module", "Symbol"),
+            )
+            if isinstance(target_entity, ModuleEntity):
+                target_type: Literal["Module", "Symbol"] = "Module"
+                target_file_path = target_entity.file_path
+                target_qname: Optional[str] = target_entity.module_name
+            else:
+                assert isinstance(target_entity, SymbolEntity)
+                target_type = "Symbol"
+                target_file_path = str(row["target_file_path"])
+                target_qname = target_entity.qualified_name
+
+            matches.append(
+                RelatedTestMatch(
+                    edge=edge,
+                    test_symbol=test_symbol,
+                    test_module=test_module,
+                    test_file_path=test_module.file_path,
+                    target_entity=target_entity,
+                    target_entity_type=target_type,
+                    target_file_path=target_file_path,
+                    target_qualified_name=target_qname,
+                    confidence=edge.provenance.confidence,
+                    evidence_records=evidence_records,
+                )
+            )
+        return matches
+
+    async def get_frameworks_and_dependencies(
+        self,
+        snapshot_id: str,
+        *,
+        conn: Optional[AsyncConnection] = None,
+    ) -> Tuple[List[FrameworkEntity], List[DependencyEntity], List[ConfigurationEntity]]:
+        """Return (frameworks, dependencies, configurations) for snapshot_id in ordinal order."""
+        kn = knowledge_nodes_table
+        stmt = (
+            select(kn)
+            .where(
+                kn.c.snapshot_id == snapshot_id,
+                kn.c.entity_type.in_(("Framework", "Dependency", "Configuration")),
+            )
+            .order_by(kn.c.entity_type.asc(), kn.c.ordinal.asc())
+        )
+        async with self._read_conn(conn) as read_conn:
+            rows = (await read_conn.execute(stmt)).mappings().all()
+
+        frameworks: List[FrameworkEntity] = []
+        dependencies: List[DependencyEntity] = []
+        configurations: List[ConfigurationEntity] = []
+        for row in rows:
+            entity = _deserialize_node_row(
+                snapshot_id=snapshot_id,
+                entity_type=row["entity_type"],
+                entity_id=row["entity_id"],
+                file_path=row["file_path"],
+                qualified_name=row["qualified_name"],
+                payload_json=row["payload_json"],
+                expected_types=("Framework", "Dependency", "Configuration"),
+            )
+            if isinstance(entity, FrameworkEntity):
+                frameworks.append(entity)
+            elif isinstance(entity, DependencyEntity):
+                dependencies.append(entity)
+            else:
+                assert isinstance(entity, ConfigurationEntity)
+                configurations.append(entity)
+        return frameworks, dependencies, configurations
+
+    async def get_import_resolutions(
+        self,
+        snapshot_id: str,
+        *,
+        target_kinds: Optional[Sequence[str]] = None,
+        source_file_path: Optional[str] = None,
+        limit: int = 200,
+        conn: Optional[AsyncConnection] = None,
+    ) -> List[ImportResolutionRecord]:
+        """Query persisted ImportResolution rows paired with owning module ID and file_path."""
+        _validate_pagination(limit)
+        kinds_filter: Optional[List[str]] = None
+        if target_kinds is not None:
+            if isinstance(target_kinds, (str, bytes)):
+                raise TypeError("target_kinds must be a sequence of strings, not str/bytes")
+            kinds_filter = list(dict.fromkeys(target_kinds))
+
+        ir = import_resolutions_table
+        kn = knowledge_nodes_table
+        s = kn.alias("s")
+
+        if source_file_path is not None:
+            # Materialize ix_nodes_type_path lookup so it drives ix_import_resolutions_module.
+            src_mod_cte = (
+                select(
+                    kn.c.snapshot_id,
+                    kn.c.entity_id,
+                    kn.c.entity_type,
+                    kn.c.file_path,
+                    kn.c.qualified_name,
+                    kn.c.payload_json,
+                )
+                .where(
+                    kn.c.snapshot_id == snapshot_id,
+                    kn.c.entity_type == "Module",
+                    kn.c.file_path == source_file_path,
+                )
+                .cte("resolution_source_module")
+                .prefix_with("MATERIALIZED")
+            )
+            stmt = (
+                select(
+                    ir.c.resolution_id.label("resolution_id"),
+                    ir.c.observation_id.label("observation_id"),
+                    ir.c.binding_ordinal.label("binding_ordinal"),
+                    ir.c.imported_name.label("imported_name"),
+                    ir.c.local_name.label("local_name"),
+                    ir.c.local_alias.label("local_alias"),
+                    ir.c.source_module_id.label("source_module_id"),
+                    ir.c.target_kind.label("target_kind"),
+                    ir.c.target_id.label("target_id"),
+                    ir.c.resolved_symbol_id.label("resolved_symbol_id"),
+                    ir.c.payload_json.label("res_payload_json"),
+                    src_mod_cte.c.entity_id.label("mod_entity_id"),
+                    src_mod_cte.c.entity_type.label("mod_entity_type"),
+                    src_mod_cte.c.file_path.label("mod_file_path"),
+                    src_mod_cte.c.qualified_name.label("mod_qualified_name"),
+                    src_mod_cte.c.payload_json.label("mod_payload_json"),
+                )
+                .select_from(
+                    src_mod_cte.join(
+                        ir,
+                        (ir.c.snapshot_id == src_mod_cte.c.snapshot_id)
+                        & (ir.c.source_module_id == src_mod_cte.c.entity_id),
+                    )
+                )
+            )
+            if kinds_filter:
+                stmt = stmt.where(ir.c.target_kind.in_(kinds_filter))
+            stmt = stmt.order_by(ir.c.observation_id.asc(), ir.c.binding_ordinal.asc()).limit(
+                limit
+            )
+        elif kinds_filter:
+            # Materialize ix_import_resolutions_kind lookup before PK sort avoids scanning all snapshot rows.
+            filtered_res_cte = (
+                select(ir)
+                .where(
+                    ir.c.snapshot_id == snapshot_id,
+                    ir.c.target_kind.in_(kinds_filter),
+                )
+                .cte("filtered_import_resolutions")
+                .prefix_with("MATERIALIZED")
+            )
+            stmt = (
+                select(
+                    filtered_res_cte.c.resolution_id.label("resolution_id"),
+                    filtered_res_cte.c.observation_id.label("observation_id"),
+                    filtered_res_cte.c.binding_ordinal.label("binding_ordinal"),
+                    filtered_res_cte.c.imported_name.label("imported_name"),
+                    filtered_res_cte.c.local_name.label("local_name"),
+                    filtered_res_cte.c.local_alias.label("local_alias"),
+                    filtered_res_cte.c.source_module_id.label("source_module_id"),
+                    filtered_res_cte.c.target_kind.label("target_kind"),
+                    filtered_res_cte.c.target_id.label("target_id"),
+                    filtered_res_cte.c.resolved_symbol_id.label("resolved_symbol_id"),
+                    filtered_res_cte.c.payload_json.label("res_payload_json"),
+                    s.c.entity_id.label("mod_entity_id"),
+                    s.c.entity_type.label("mod_entity_type"),
+                    s.c.file_path.label("mod_file_path"),
+                    s.c.qualified_name.label("mod_qualified_name"),
+                    s.c.payload_json.label("mod_payload_json"),
+                )
+                .select_from(
+                    filtered_res_cte.outerjoin(
+                        s,
+                        (s.c.snapshot_id == filtered_res_cte.c.snapshot_id)
+                        & (s.c.entity_id == filtered_res_cte.c.source_module_id),
+                    )
+                )
+                .order_by(
+                    filtered_res_cte.c.observation_id.asc(),
+                    filtered_res_cte.c.binding_ordinal.asc(),
+                )
+                .limit(limit)
+            )
+        else:
+            stmt = (
+                select(
+                    ir.c.resolution_id.label("resolution_id"),
+                    ir.c.observation_id.label("observation_id"),
+                    ir.c.binding_ordinal.label("binding_ordinal"),
+                    ir.c.imported_name.label("imported_name"),
+                    ir.c.local_name.label("local_name"),
+                    ir.c.local_alias.label("local_alias"),
+                    ir.c.source_module_id.label("source_module_id"),
+                    ir.c.target_kind.label("target_kind"),
+                    ir.c.target_id.label("target_id"),
+                    ir.c.resolved_symbol_id.label("resolved_symbol_id"),
+                    ir.c.payload_json.label("res_payload_json"),
+                    s.c.entity_id.label("mod_entity_id"),
+                    s.c.entity_type.label("mod_entity_type"),
+                    s.c.file_path.label("mod_file_path"),
+                    s.c.qualified_name.label("mod_qualified_name"),
+                    s.c.payload_json.label("mod_payload_json"),
+                )
+                .select_from(
+                    ir.outerjoin(
+                        s,
+                        (s.c.snapshot_id == ir.c.snapshot_id)
+                        & (s.c.entity_id == ir.c.source_module_id),
+                    )
+                )
+                .where(ir.c.snapshot_id == snapshot_id)
+                .order_by(ir.c.observation_id.asc(), ir.c.binding_ordinal.asc())
+                .limit(limit)
+            )
+
+        async with self._read_conn(conn) as read_conn:
+            if limit == 0 or (kinds_filter is not None and not kinds_filter):
+                return []
+            rows = (await read_conn.execute(stmt)).mappings().all()
+
+        records: List[ImportResolutionRecord] = []
+        for row in rows:
+            if row["mod_entity_id"] is None:
+                raise SnapshotPersistenceError(
+                    f"ImportResolution '{row['resolution_id']}' references missing module "
+                    f"'{row['source_module_id']}' in snapshot '{snapshot_id}'"
+                )
+            mod_entity = _deserialize_node_row(
+                snapshot_id=snapshot_id,
+                entity_type=row["mod_entity_type"],
+                entity_id=row["mod_entity_id"],
+                file_path=row["mod_file_path"],
+                qualified_name=row["mod_qualified_name"],
+                payload_json=row["mod_payload_json"],
+                expected_types=("Module",),
+            )
+            assert isinstance(mod_entity, ModuleEntity)
+            resolution = _deserialize_resolution_row(
+                snapshot_id=snapshot_id,
+                resolution_id=row["resolution_id"],
+                observation_id=row["observation_id"],
+                binding_ordinal=row["binding_ordinal"],
+                imported_name=row["imported_name"],
+                local_name=row["local_name"],
+                local_alias=row["local_alias"],
+                target_kind=row["target_kind"],
+                target_id=row["target_id"],
+                resolved_symbol_id=row["resolved_symbol_id"],
+                payload_json=row["res_payload_json"],
+            )
+            records.append(
+                ImportResolutionRecord(
+                    source_module_id=mod_entity.id,
+                    source_file_path=mod_entity.file_path,
+                    resolution=resolution,
+                )
+            )
+        return records
 
     async def get_latest_snapshot(
         self,
@@ -1215,6 +2396,9 @@ class SQLiteKnowledgeStore:
 __all__ = [
     "DEFAULT_KNOWLEDGE_DATABASE_URL",
     "DuplicateSnapshotError",
+    "ImportResolutionRecord",
+    "ModuleImportLink",
+    "RelatedTestMatch",
     "SQLiteKnowledgeStore",
     "SnapshotPersistenceError",
     "SnapshotSummary",

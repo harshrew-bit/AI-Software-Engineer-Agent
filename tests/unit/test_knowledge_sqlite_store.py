@@ -25,7 +25,13 @@ from app.knowledge.db_schema import (
     knowledge_nodes_table,
     repository_snapshots_table,
 )
-from app.knowledge.hashing import fact_hash, import_observation_hash, inference_hash
+from app.knowledge.hashing import (
+    SNAPSHOT_GRAPH_DIGEST_VERSION,
+    compute_snapshot_graph_digest,
+    fact_hash,
+    import_observation_hash,
+    inference_hash,
+)
 from app.knowledge.schema import (
     FactProvenance,
     ImportResolution,
@@ -1251,3 +1257,472 @@ async def test_caller_provided_connection_transactions_savepoints_and_guards(
             assert (await pre_tx_conn.execute(text("PRAGMA foreign_keys"))).scalar_one() == 0
     finally:
         await raw_engine.dispose()
+
+
+async def test_save_snapshot_persists_canonical_graph_digest_and_checks_on_conflict_ignore(
+    tmp_path: Path,
+) -> None:
+    """save_snapshot stores graph_digest_version/graph_sha256 and detects digest mismatch on ignore."""
+    snap = _build_complex_snapshot(tmp_path, name="digest_persist_repo")
+    expected_ver, expected_sha = compute_snapshot_graph_digest(snap)
+    db_url = f"sqlite+aiosqlite:///{tmp_path / 'digest_persist.db'}"
+
+    async with SQLiteKnowledgeStore(db_url) as store:
+        summary = await store.save_snapshot(snap)
+        assert summary.graph_digest_version == expected_ver == SNAPSHOT_GRAPH_DIGEST_VERSION
+        assert summary.graph_sha256 == expected_sha
+
+        listed = await store.list_snapshots(snap.repository.id)
+        assert len(listed) == 1
+        assert listed[0].graph_digest_version == expected_ver
+        assert listed[0].graph_sha256 == expected_sha
+
+        loaded = await store.load_snapshot(snap.id, validate=True, require_graph_digest=True)
+        assert loaded == snap
+
+        # Mutate stored graph_sha256 to a different valid 64-hex string -> on_conflict='ignore' fails
+        other_sha = ("f" if expected_sha[0] != "f" else "e") + expected_sha[1:]
+        async with store.engine.begin() as conn:
+            await conn.execute(
+                update(repository_snapshots_table)
+                .where(repository_snapshots_table.c.id == snap.id)
+                .values(graph_sha256=other_sha)
+            )
+        with pytest.raises(SnapshotPersistenceError, match="different envelope metadata"):
+            await store.save_snapshot(snap, on_conflict="ignore")
+
+
+async def test_load_snapshot_rejects_swapped_valid_ordinals_even_when_validate_false(
+    tmp_path: Path,
+) -> None:
+    """Swapping two valid ordinals with unchanged payloads is rejected by graph_sha256 and validate."""
+    snap = _build_complex_snapshot(tmp_path, name="ordinal_swap_repo")
+    assert len(snap.symbols) >= 2
+    assert len(snap.modules) >= 2
+    sym0, sym1 = snap.symbols[0], snap.symbols[1]
+    mod0, mod1 = snap.modules[0], snap.modules[1]
+
+    # Case A: Swap Symbol ordinals 0 <-> 1
+    db_sym = f"sqlite+aiosqlite:///{tmp_path / 'swap_sym.db'}"
+    async with SQLiteKnowledgeStore(db_sym) as store:
+        await store.save_snapshot(snap)
+        async with store.engine.begin() as conn:
+            await conn.execute(
+                update(knowledge_nodes_table)
+                .where(knowledge_nodes_table.c.snapshot_id == snap.id, knowledge_nodes_table.c.entity_id == sym0.id)
+                .values(ordinal=999_999)
+            )
+            await conn.execute(
+                update(knowledge_nodes_table)
+                .where(knowledge_nodes_table.c.snapshot_id == snap.id, knowledge_nodes_table.c.entity_id == sym1.id)
+                .values(ordinal=0)
+            )
+            await conn.execute(
+                update(knowledge_nodes_table)
+                .where(knowledge_nodes_table.c.snapshot_id == snap.id, knowledge_nodes_table.c.entity_id == sym0.id)
+                .values(ordinal=1)
+            )
+
+        with pytest.raises(SnapshotPersistenceError, match="graph_sha256"):
+            await store.load_snapshot(snap.id, validate=False)
+        with pytest.raises((SnapshotPersistenceError, GraphValidationError)):
+            await store.load_snapshot(snap.id, validate=True)
+
+    # Case B: Swap Module ordinals 0 <-> 1
+    db_mod = f"sqlite+aiosqlite:///{tmp_path / 'swap_mod.db'}"
+    async with SQLiteKnowledgeStore(db_mod) as store:
+        await store.save_snapshot(snap)
+        async with store.engine.begin() as conn:
+            await conn.execute(
+                update(knowledge_nodes_table)
+                .where(knowledge_nodes_table.c.snapshot_id == snap.id, knowledge_nodes_table.c.entity_id == mod0.id)
+                .values(ordinal=999_999)
+            )
+            await conn.execute(
+                update(knowledge_nodes_table)
+                .where(knowledge_nodes_table.c.snapshot_id == snap.id, knowledge_nodes_table.c.entity_id == mod1.id)
+                .values(ordinal=0)
+            )
+            await conn.execute(
+                update(knowledge_nodes_table)
+                .where(knowledge_nodes_table.c.snapshot_id == snap.id, knowledge_nodes_table.c.entity_id == mod0.id)
+                .values(ordinal=1)
+            )
+
+        with pytest.raises(SnapshotPersistenceError, match="graph_sha256"):
+            await store.load_snapshot(snap.id, validate=False)
+        with pytest.raises((SnapshotPersistenceError, GraphValidationError)):
+            await store.load_snapshot(snap.id, validate=True)
+
+
+async def test_load_snapshot_detects_correlated_deletions_and_unhashed_payload_tampering(
+    tmp_path: Path,
+) -> None:
+    """graph_sha256 catches correlated Symbol+DEFINES/Framework+USES_FRAMEWORK/TESTS deletions and payload edits."""
+    repo_dir = tmp_path / "correlated_del_repo"
+    (repo_dir / "app").mkdir(parents=True)
+    (repo_dir / "tests").mkdir()
+    (repo_dir / "pyproject.toml").write_text(
+        '[project]\nname = "demo"\nversion = "0.1.0"\ndependencies = ["fastapi>=0.110"]\n',
+        encoding="utf-8",
+    )
+    (repo_dir / "app" / "__init__.py").write_text("", encoding="utf-8")
+    (repo_dir / "app" / "core.py").write_text(
+        "from fastapi import FastAPI\n\ndef used_fn():\n    return 1\n",
+        encoding="utf-8",
+    )
+    (repo_dir / "tests" / "test_core.py").write_text(
+        "from app.core import used_fn\n\ndef test_used():\n    assert used_fn() == 1\n",
+        encoding="utf-8",
+    )
+    (repo_dir / "zzz_extra.py").write_text(
+        "def z_unreferenced_leaf():\n    return 42\n",
+        encoding="utf-8",
+    )
+    _init_committed_repo(repo_dir)
+    snap = build_repository_snapshot(repo_dir)
+
+    # Confirm last Symbol is unreferenced by anything other than its DEFINES edge
+    leaf_last_sym = snap.symbols[-1]
+    assert leaf_last_sym.name == "z_unreferenced_leaf"
+    leaf_edges = [
+        e for e in snap.edges if leaf_last_sym.id in (e.source_id, e.target_id)
+    ]
+    assert len(leaf_edges) == 1 and leaf_edges[0].relation_type == "DEFINES"
+    leaf_defines_edge = leaf_edges[0]
+
+    tests_edge = next(e for e in snap.edges if e.relation_type == "TESTS")
+    last_fw = snap.frameworks[-1]
+    uses_fw_edge = next(
+        e for e in snap.edges if e.relation_type == "USES_FRAMEWORK" and e.target_id == last_fw.id
+    )
+
+    # 1. Correlated deletion: last Symbol (contiguous ordinals preserved) + its DEFINES edge
+    async def delete_leaf_symbol_and_defines(conn):
+        await conn.execute(
+            delete(knowledge_edges_table).where(
+                knowledge_edges_table.c.snapshot_id == snap.id,
+                knowledge_edges_table.c.edge_id == leaf_defines_edge.id,
+            )
+        )
+        await conn.execute(
+            delete(knowledge_nodes_table).where(
+                knowledge_nodes_table.c.snapshot_id == snap.id,
+                knowledge_nodes_table.c.entity_id == leaf_last_sym.id,
+            )
+        )
+
+    await _run_corruption_case(
+        tmp_path, "corr_sym_defines", snap, delete_leaf_symbol_and_defines, SnapshotPersistenceError
+    )
+
+    # 2. Deletion of a TESTS edge
+    async def delete_tests_edge(conn):
+        await conn.execute(
+            delete(knowledge_edges_table).where(
+                knowledge_edges_table.c.snapshot_id == snap.id,
+                knowledge_edges_table.c.edge_id == tests_edge.id,
+            )
+        )
+
+    await _run_corruption_case(
+        tmp_path, "del_tests_edge", snap, delete_tests_edge, SnapshotPersistenceError
+    )
+
+    # 3. Correlated deletion: last Framework + its USES_FRAMEWORK edge
+    async def delete_fw_and_edge(conn):
+        await conn.execute(
+            delete(knowledge_edges_table).where(
+                knowledge_edges_table.c.snapshot_id == snap.id,
+                knowledge_edges_table.c.edge_id == uses_fw_edge.id,
+            )
+        )
+        await conn.execute(
+            delete(knowledge_nodes_table).where(
+                knowledge_nodes_table.c.snapshot_id == snap.id,
+                knowledge_nodes_table.c.entity_id == last_fw.id,
+            )
+        )
+
+    await _run_corruption_case(
+        tmp_path, "corr_fw_edge", snap, delete_fw_and_edge, SnapshotPersistenceError
+    )
+
+    # 4. Payload tampering on ModuleEntity.line_count (which is excluded from fact_hash)
+    mod0 = snap.modules[0]
+    tampered_mod_json = mod0.model_copy(update={"line_count": (mod0.line_count or 0) + 123}).model_dump_json()
+
+    async def tamper_module_payload(conn):
+        await conn.execute(
+            update(knowledge_nodes_table)
+            .where(
+                knowledge_nodes_table.c.snapshot_id == snap.id,
+                knowledge_nodes_table.c.entity_id == mod0.id,
+            )
+            .values(payload_json=tampered_mod_json)
+        )
+
+    await _run_corruption_case(
+        tmp_path, "tamper_mod_payload", snap, tamper_module_payload, SnapshotPersistenceError
+    )
+
+
+async def test_legacy_7_column_schema_migration_compatibility_and_invariant_enforcement(
+    tmp_path: Path,
+) -> None:
+    """initialize() migrates legacy 7-col DBs, preserves legacy loads, upgrades via replace, and rejects bad digests."""
+    snap = _build_complex_snapshot(tmp_path, name="legacy_mig_repo")
+    db_file = tmp_path / "legacy_m2c.db"
+    db_url = f"sqlite+aiosqlite:///{db_file}"
+
+    # 1. Seed authentic pre-M2F.2 database without graph_digest_version / graph_sha256 columns
+    seed_store = SQLiteKnowledgeStore(db_url)
+    discovered_rows, fingerprint_rows, node_rows, edge_rows, resolution_rows = (
+        seed_store._prepare_snapshot_rows(snap)
+    )
+    await seed_store.dispose()
+
+    legacy_engine = create_async_engine(db_url)
+    try:
+        async with legacy_engine.begin() as conn:
+            await conn.execute(text("PRAGMA foreign_keys = ON"))
+            await conn.execute(
+                text(
+                    "CREATE TABLE repository_snapshots ("
+                    "id TEXT PRIMARY KEY, "
+                    "repo_id TEXT NOT NULL, "
+                    "commit_sha TEXT, "
+                    "content_fingerprint TEXT NOT NULL, "
+                    "schema_version TEXT NOT NULL, "
+                    "scanner_version TEXT NOT NULL, "
+                    "created_at DATETIME NOT NULL, "
+                    "CONSTRAINT ck_snapshots_content_fingerprint_len CHECK (length(content_fingerprint) = 64))"
+                )
+            )
+            await conn.execute(
+                text("CREATE INDEX ix_snapshots_repo_commit ON repository_snapshots (repo_id, commit_sha)")
+            )
+            await conn.execute(
+                text(
+                    "CREATE INDEX ix_snapshots_repo_created "
+                    "ON repository_snapshots (repo_id, created_at, id)"
+                )
+            )
+            # Create remaining child and auxiliary tables identically to pre-M2F.2 schema (a3c0368)
+            for tbl in (
+                discovered_files_table,
+                file_fingerprints_table,
+                knowledge_nodes_table,
+                knowledge_edges_table,
+                import_resolutions_table,
+                generated_annotations_table,
+            ):
+                await conn.run_sync(tbl.create)
+
+            await conn.execute(
+                insert(generated_annotations_table),
+                {
+                    "entity_id": snap.modules[0].id,
+                    "content_hash": "0" * 64,
+                    "summary": "Pre-existing legacy annotation",
+                    "provider": "test",
+                    "model": "test-model",
+                    "generated_at": datetime.now(timezone.utc),
+                },
+            )
+
+            await conn.execute(
+                text(
+                    "INSERT INTO repository_snapshots "
+                    "(id, repo_id, commit_sha, content_fingerprint, schema_version, scanner_version, created_at) "
+                    "VALUES (:id, :repo_id, :commit_sha, :content_fingerprint, :schema_version, :scanner_version, :created_at)"
+                ),
+                {
+                    "id": snap.id,
+                    "repo_id": snap.repository.id,
+                    "commit_sha": snap.commit_sha,
+                    "content_fingerprint": snap.content_fingerprint,
+                    "schema_version": snap.schema_version,
+                    "scanner_version": snap.scanner_version,
+                    "created_at": datetime.now(timezone.utc).isoformat(),
+                },
+            )
+            for tbl, rows in (
+                (discovered_files_table, discovered_rows),
+                (file_fingerprints_table, fingerprint_rows),
+                (knowledge_nodes_table, node_rows),
+                (knowledge_edges_table, edge_rows),
+                (import_resolutions_table, resolution_rows),
+            ):
+                if rows:
+                    await conn.execute(insert(tbl), rows)
+    finally:
+        await legacy_engine.dispose()
+
+    # 2. Initialize via real SQLiteKnowledgeStore.initialize() migration path
+    async with SQLiteKnowledgeStore(db_url) as store:
+        # Calling initialize() twice must remain idempotent
+        await store.initialize()
+
+        async with store.engine.connect() as conn:
+            cols = {
+                row["name"]
+                for row in (await conn.execute(text("PRAGMA table_info(repository_snapshots)"))).mappings().all()
+            }
+            index_rows = (
+                await conn.execute(text("PRAGMA index_list(repository_snapshots)"))
+            ).mappings().all()
+            index_cols: dict[str, list[str]] = {}
+            for idx_row in index_rows:
+                idx_name = str(idx_row["name"])
+                info_rows = (
+                    await conn.execute(text(f"PRAGMA index_info('{idx_name}')"))
+                ).mappings().all()
+                index_cols[idx_name] = [str(r["name"]) for r in info_rows]
+            ann_rows = (await conn.execute(select(generated_annotations_table))).mappings().all()
+        assert {"graph_digest_version", "graph_sha256"} <= cols
+        assert index_cols.get("ix_snapshots_repo_commit") == ["repo_id", "commit_sha"]
+        assert index_cols.get("ix_snapshots_repo_created") == ["repo_id", "created_at", "id"]
+        assert len(ann_rows) == 1
+        assert ann_rows[0]["summary"] == "Pre-existing legacy annotation"
+
+        # Original CHECK constraint ck_snapshots_content_fingerprint_len must remain active
+        with pytest.raises(IntegrityError):
+            async with store.engine.begin() as conn:
+                await conn.execute(
+                    text(
+                        "INSERT INTO repository_snapshots "
+                        "(id, repo_id, commit_sha, content_fingerprint, schema_version, scanner_version, created_at) "
+                        "VALUES ('bad_fp', 'r1', NULL, 'short', '1.0.0', '0.1.0', '2026-11-29T00:00:00')"
+                    )
+                )
+
+        # Legacy row loads with require_graph_digest=False, fails with require_graph_digest=True
+        summaries = await store.list_snapshots(snap.repository.id)
+        assert len(summaries) == 1
+        assert summaries[0].graph_digest_version is None
+        assert summaries[0].graph_sha256 is None
+
+        loaded_legacy = await store.load_snapshot(
+            snap.id, validate=True, require_graph_digest=False
+        )
+        assert loaded_legacy == snap
+
+        with pytest.raises(SnapshotPersistenceError, match="missing required graph_sha256"):
+            await store.load_snapshot(snap.id, validate=True, require_graph_digest=True)
+
+        # on_conflict='ignore' preserves legacy row compatibility
+        ignored_summary = await store.save_snapshot(snap, on_conflict="ignore")
+        assert ignored_summary.graph_digest_version is None
+        assert ignored_summary.graph_sha256 is None
+
+        # Application-level invariant enforcement catches malformed columns on migrated DB (no table CHECK)
+        for bad_ver, bad_sha in [
+            ("v1", None),
+            (None, "a" * 64),
+            ("v2", "a" * 64),
+            ("v1", "not-64-hex"),
+        ]:
+            async with store.engine.begin() as conn:
+                await conn.execute(
+                    update(repository_snapshots_table)
+                    .where(repository_snapshots_table.c.id == snap.id)
+                    .values(graph_digest_version=bad_ver, graph_sha256=bad_sha)
+                )
+            with pytest.raises(SnapshotPersistenceError):
+                await store.load_snapshot(snap.id, validate=False)
+            with pytest.raises(SnapshotPersistenceError):
+                await store.list_snapshots(snap.repository.id)
+            with pytest.raises(SnapshotPersistenceError):
+                await store.save_snapshot(snap, on_conflict="ignore")
+
+        # on_conflict='replace' heals/upgrades row with canonical v1 graph_sha256
+        upgraded = await store.save_snapshot(snap, on_conflict="replace")
+        _, expected_sha = compute_snapshot_graph_digest(snap)
+        assert upgraded.graph_digest_version == SNAPSHOT_GRAPH_DIGEST_VERSION == "v1"
+        assert upgraded.graph_sha256 == expected_sha
+        loaded_upgraded = await store.load_snapshot(
+            snap.id, validate=True, require_graph_digest=True
+        )
+        assert loaded_upgraded == snap
+
+
+async def test_roundtrip_unsorted_collections_save_and_load_verifies_graph_digest(
+    tmp_path: Path,
+) -> None:
+    """Unsorted file_inventory, file_fingerprints, import_resolutions, and edges round-trip and verify."""
+    snap = _build_complex_snapshot(tmp_path, name="unsorted_cols_repo")
+    assert len(snap.file_inventory) >= 2
+    assert len(snap.file_fingerprints) >= 2
+    assert len(snap.import_resolutions) >= 2
+    assert len(snap.edges) >= 2
+
+    unsorted_snap = snap.model_copy(
+        update={
+            "file_inventory": list(reversed(snap.file_inventory)),
+            "file_fingerprints": list(reversed(snap.file_fingerprints)),
+            "import_resolutions": list(reversed(snap.import_resolutions)),
+            "edges": list(reversed(snap.edges)),
+        }
+    )
+    assert unsorted_snap.file_inventory != snap.file_inventory
+    assert unsorted_snap.file_fingerprints != snap.file_fingerprints
+    assert unsorted_snap.import_resolutions != snap.import_resolutions
+    assert unsorted_snap.edges != snap.edges
+    assert compute_snapshot_graph_digest(unsorted_snap) == compute_snapshot_graph_digest(snap)
+
+    db_url = f"sqlite+aiosqlite:///{tmp_path / 'unsorted_roundtrip.db'}"
+    async with SQLiteKnowledgeStore(db_url) as store:
+        summary = await store.save_snapshot(unsorted_snap, validate=False)
+        assert summary.graph_digest_version == "v1"
+        loaded = await store.load_snapshot(
+            unsorted_snap.id,
+            validate=True,
+            require_graph_digest=True,
+        )
+        assert loaded == snap
+
+
+async def test_load_snapshot_and_on_conflict_ignore_dispatch_stored_digest_version(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Loading and on_conflict='ignore' verify stored v1 digests by persisted version even if current version advances."""
+    import app.knowledge.sqlite_store as store_mod
+
+    snap = _build_complex_snapshot(tmp_path, name="dispatch_ver_repo")
+    db_url = f"sqlite+aiosqlite:///{tmp_path / 'dispatch_ver.db'}"
+    ver_v1, sha_v1 = compute_snapshot_graph_digest(snap, digest_version="v1")
+
+    async with SQLiteKnowledgeStore(db_url) as store:
+        saved = await store.save_snapshot(snap)
+        assert saved.graph_digest_version == "v1"
+        assert saved.graph_sha256 == sha_v1
+
+        # Simulate a future runtime where current default digest version bumped to "v2",
+        # while "v1" remains registered in SUPPORTED_SNAPSHOT_GRAPH_DIGEST_VERSIONS.
+        calls: list[str] = []
+
+        def _fake_compute(
+            target: RepositorySnapshot,
+            *,
+            digest_version: str = "v2",
+        ) -> tuple[str, str]:
+            calls.append(digest_version)
+            if digest_version == "v1":
+                return ver_v1, sha_v1
+            return "v2", "f" * 64
+
+        monkeypatch.setattr(store_mod, "SNAPSHOT_GRAPH_DIGEST_VERSION", "v2")
+        monkeypatch.setattr(store_mod, "SUPPORTED_SNAPSHOT_GRAPH_DIGEST_VERSIONS", ("v1", "v2"))
+        monkeypatch.setattr(store_mod, "compute_snapshot_graph_digest", _fake_compute)
+
+        loaded = await store.load_snapshot(snap.id, validate=True, require_graph_digest=True)
+        assert loaded == snap
+        assert calls == ["v1"]
+
+        calls.clear()
+        ignored = await store.save_snapshot(snap, on_conflict="ignore")
+        assert ignored.graph_digest_version == "v1"
+        assert ignored.graph_sha256 == sha_v1
+        assert calls == ["v2", "v1", "v1"]

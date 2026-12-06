@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 from sqlalchemy import (
     Boolean,
     CheckConstraint,
@@ -18,6 +20,20 @@ from sqlalchemy import (
     UniqueConstraint,
 )
 
+from app.knowledge.hashing import SUPPORTED_SNAPSHOT_GRAPH_DIGEST_VERSIONS
+
+_DIGEST_VERSION_TOKEN_RE = re.compile(r"^[a-z0-9_]+$")
+if not SUPPORTED_SNAPSHOT_GRAPH_DIGEST_VERSIONS:
+    raise RuntimeError("SUPPORTED_SNAPSHOT_GRAPH_DIGEST_VERSIONS must not be empty")
+for _digest_ver in SUPPORTED_SNAPSHOT_GRAPH_DIGEST_VERSIONS:
+    if not _DIGEST_VERSION_TOKEN_RE.fullmatch(_digest_ver):
+        raise RuntimeError(
+            f"Invalid snapshot graph digest version token in registry: {_digest_ver!r}"
+        )
+_SUPPORTED_GRAPH_DIGEST_VERSIONS_SQL = ", ".join(
+    f"'{ver}'" for ver in SUPPORTED_SNAPSHOT_GRAPH_DIGEST_VERSIONS
+)
+
 # Dedicated MetaData keeps M2C knowledge tables independent of app.models.db_models.Base.
 knowledge_metadata = MetaData()
 
@@ -30,10 +46,22 @@ repository_snapshots_table = Table(
     Column("content_fingerprint", Text, nullable=False),
     Column("schema_version", Text, nullable=False),
     Column("scanner_version", Text, nullable=False),
+    Column("graph_digest_version", Text, nullable=True),
+    Column("graph_sha256", Text, nullable=True),
     Column("created_at", DateTime(timezone=True), nullable=False),
     CheckConstraint(
         "length(content_fingerprint) = 64",
         name="ck_snapshots_content_fingerprint_len",
+    ),
+    CheckConstraint(
+        "(graph_sha256 IS NULL AND graph_digest_version IS NULL) "
+        "OR ("
+        "graph_sha256 IS NOT NULL "
+        "AND graph_digest_version IS NOT NULL "
+        "AND length(graph_sha256) = 64 "
+        f"AND graph_digest_version IN ({_SUPPORTED_GRAPH_DIGEST_VERSIONS_SQL})"
+        ")",
+        name="ck_snapshots_graph_digest",
     ),
     Index("ix_snapshots_repo_commit", "repo_id", "commit_sha"),
     Index("ix_snapshots_repo_created", "repo_id", "created_at", "id"),
