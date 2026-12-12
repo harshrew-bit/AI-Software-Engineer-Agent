@@ -13,6 +13,7 @@ from sqlalchemy import (
     Integer,
     String,
     Text,
+    UniqueConstraint,
 )
 from sqlalchemy.orm import DeclarativeBase, relationship
 
@@ -57,7 +58,12 @@ class TaskModel(Base):
     )
 
     # Relationships
-    steps = relationship("StepModel", back_populates="task", cascade="all, delete-orphan")
+    steps = relationship(
+        "StepModel",
+        back_populates="task",
+        cascade="all, delete-orphan",
+        order_by="StepModel.step_index",
+    )
     tool_calls = relationship("ToolCallModel", back_populates="task", cascade="all, delete-orphan")
     approval_requests = relationship(
         "ApprovalRequestModel", back_populates="task", cascade="all, delete-orphan"
@@ -67,6 +73,9 @@ class TaskModel(Base):
 class StepModel(Base):
     """Step/Node execution record in the workflow."""
     __tablename__ = "task_steps"
+    __table_args__ = (
+        UniqueConstraint("task_id", "step_index", name="uq_task_steps_task_step_index"),
+    )
 
     id = Column(String(64), primary_key=True, index=True)
     task_id = Column(String(64), ForeignKey("tasks.id", ondelete="CASCADE"), nullable=False, index=True)

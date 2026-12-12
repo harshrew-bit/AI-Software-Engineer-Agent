@@ -19,6 +19,8 @@ def test_settings(tmp_path) -> Settings:
         debug=True,
         database_url=f"sqlite+aiosqlite:///{tmp_path}/test_agent.db",
         workspaces_root=tmp_path / "workspaces",
+        knowledge_database_url=f"sqlite+aiosqlite:///{tmp_path}/test_knowledge.db",
+        knowledge_okf_root=tmp_path / "knowledge_okf",
         default_llm_provider="mock",
         gemini_api_key="mock_key",
         github_token="",

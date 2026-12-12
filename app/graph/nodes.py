@@ -1,5 +1,6 @@
 """LangGraph Node Implementations with Agentic Tool Execution Loop & DB Auditing."""
 
+import asyncio
 import logging
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
@@ -17,6 +18,7 @@ from app.agents.schemas import (
 )
 from app.config import get_settings
 from app.graph.state import GraphState
+from app.knowledge.service import KnowledgeService, RepositoryKnowledgeAnalysis
 from app.llm.base import BaseLLMClient, LLMMessage
 from app.models.enums import TaskStatus, WorkflowPhase
 from app.models.state import AgentPlan, PlanStep
@@ -39,16 +41,139 @@ class WorkflowContext:
         tool_registry: Optional[ToolRegistry] = None,
         repository: Optional[Any] = None,
         settings: Optional[Any] = None,
+        knowledge_service: Optional[KnowledgeService] = None,
+        allow_ephemeral_knowledge: bool = True,
     ):
         self.llm_client = llm_client
         self.tool_registry = tool_registry or create_default_tool_registry()
         self.repository = repository
         self.settings = settings or get_settings()
+        self.knowledge_service = knowledge_service
+        self.allow_ephemeral_knowledge = allow_ephemeral_knowledge
+
+
+def _serialize_knowledge_metadata(
+    analysis: RepositoryKnowledgeAnalysis,
+) -> Dict[str, Any]:
+    """Convert RepositoryKnowledgeAnalysis metadata into a JSON-serializable dict."""
+    meta = analysis.metadata
+    return {
+        "enabled": meta.enabled,
+        "reused_snapshot": meta.reused_snapshot,
+        "reuse_reason": meta.reuse_reason,
+        "snapshot_id": meta.snapshot_id,
+        "persisted": meta.persisted,
+        "repo_id": meta.repo_id,
+        "commit_sha": meta.commit_sha,
+        "content_fingerprint": meta.content_fingerprint,
+        "graph_digest_version": meta.graph_digest_version,
+        "graph_sha256": meta.graph_sha256,
+        "verified_at": meta.verified_at.isoformat() if meta.verified_at is not None else None,
+        "okf_dir": str(meta.okf_dir) if meta.okf_dir is not None else None,
+        "okf_mode_executed": meta.okf_mode_executed,
+        "okf_fallback_reason": meta.okf_fallback_reason,
+        "total_files": meta.total_files,
+        "total_modules": meta.total_modules,
+        "total_symbols": meta.total_symbols,
+        "framework_names": list(meta.framework_names),
+        "warnings": list(meta.warnings),
+        "fallback_used": analysis.fallback_used,
+        "error": analysis.error,
+        "cleanup_error": None,
+    }
+
+
+async def _legacy_repository_analysis(
+    state: GraphState,
+    context: WorkflowContext,
+    tool_context: ToolExecutionContext,
+    *,
+    fallback_error: Optional[str] = None,
+    cleanup_error: Optional[str] = None,
+    knowledge_enabled: bool = True,
+    reuse_reason: Optional[str] = None,
+    fallback_used: Optional[bool] = None,
+) -> GraphState:
+    """Fallback repository discovery using list_files and heuristic framework detection."""
+    list_res = await context.tool_registry.dispatch(
+        "list_files",
+        {"directory": ".", "recursive": True},
+        tool_context,
+    )
+    file_list = list_res.output.splitlines() if list_res.success and list_res.output else []
+
+    detected_framework = "Python"
+    test_command = "pytest -v"
+    if any(f.endswith(".py") for f in file_list):
+        detected_framework = "Python"
+        test_command = "pytest -v"
+    elif any(f.endswith("package.json") for f in file_list):
+        detected_framework = "Node.js"
+        test_command = "npm test"
+    elif any(f.endswith("Cargo.toml") for f in file_list):
+        detected_framework = "Rust"
+        test_command = "cargo test"
+
+    summary = (
+        f"Repository contains {len(file_list)} files.\n"
+        f"Detected Framework: {detected_framework}\n"
+        f"Detected Test Command: {test_command}\n"
+        f"Key files:\n" + "\n".join(f"  - {f}" for f in file_list[:15])
+    )
+
+    resolved_reason = reuse_reason or (
+        "legacy_fallback" if fallback_error is not None else "disabled"
+    )
+    resolved_fallback_used = (
+        fallback_used if fallback_used is not None else (fallback_error is not None)
+    )
+    warnings: List[str] = []
+    if fallback_error:
+        warnings.append(fallback_error)
+    if cleanup_error:
+        warnings.append(f"Cleanup error: {cleanup_error}")
+
+    return {
+        **state,
+        "current_phase": WorkflowPhase.REPOSITORY_ANALYSIS.value,
+        "file_list": file_list,
+        "detected_framework": detected_framework,
+        "detected_test_command": test_command,
+        "repo_summary": summary,
+        "architectural_context": "",
+        "knowledge_snapshot_id": None,
+        "knowledge_content_fingerprint": None,
+        "knowledge_okf_dir": None,
+        "knowledge_metadata": {
+            "enabled": knowledge_enabled,
+            "reused_snapshot": False,
+            "reuse_reason": resolved_reason,
+            "snapshot_id": None,
+            "persisted": False,
+            "repo_id": None,
+            "commit_sha": None,
+            "content_fingerprint": None,
+            "graph_digest_version": None,
+            "graph_sha256": None,
+            "verified_at": None,
+            "okf_dir": None,
+            "okf_mode_executed": None,
+            "okf_fallback_reason": None,
+            "total_files": len(file_list),
+            "total_modules": 0,
+            "total_symbols": 0,
+            "framework_names": [],
+            "warnings": warnings,
+            "fallback_used": resolved_fallback_used,
+            "error": fallback_error,
+            "cleanup_error": cleanup_error,
+        },
+    }
 
 
 # --- Node 1: Repository Analysis ---
 async def repository_analysis_node(state: GraphState, context: WorkflowContext) -> GraphState:
-    """Analyze repo structure, find relevant files and detect test configurations."""
+    """Analyze repo structure via KnowledgeService with deterministic legacy fallback."""
     task_id = state["task_id"]
     logger.info(f"[{task_id}] Running Repository Analysis Node")
     workspace_path = Path(state["workspace_path"])
@@ -74,42 +199,93 @@ async def repository_analysis_node(state: GraphState, context: WorkflowContext) 
         ),
     )
 
-    # 1. List repository files
-    list_tool = context.tool_registry.get_tool("list_files")
-    list_res = await context.tool_registry.dispatch(
-        "list_files",
-        {"directory": ".", "recursive": True},
-        tool_context,
-    )
-    file_list = list_res.output.splitlines() if list_res.success and list_res.output else []
+    knowledge_enabled = bool(getattr(context.settings, "knowledge_enabled", True))
+    ks = context.knowledge_service
+    owns_local_ks = False
+    if ks is None:
+        if not context.allow_ephemeral_knowledge:
+            logger.info(
+                f"[{task_id}] Ephemeral KnowledgeService creation disallowed; using lightweight legacy discovery."
+            )
+            return await _legacy_repository_analysis(
+                state,
+                context,
+                tool_context,
+                knowledge_enabled=knowledge_enabled,
+                reuse_reason="ephemeral_disallowed" if knowledge_enabled else "disabled",
+                fallback_used=knowledge_enabled,
+            )
+        ks = KnowledgeService(settings=context.settings)
+        owns_local_ks = True
 
-    # 2. Detect language & framework
-    detected_framework = "Python"
-    test_command = "pytest -v"
-    if any(f.endswith(".py") for f in file_list):
-        detected_framework = "Python"
-        test_command = "pytest -v"
-    elif any(f.endswith("package.json") for f in file_list):
-        detected_framework = "Node.js"
-        test_command = "npm test"
-    elif any(f.endswith("Cargo.toml") for f in file_list):
-        detected_framework = "Rust"
-        test_command = "cargo test"
+    analysis: Optional[RepositoryKnowledgeAnalysis] = None
+    analysis_error: Optional[Exception] = None
+    outer_exc: Optional[BaseException] = None
+    cleanup_error: Optional[BaseException] = None
 
-    summary = (
-        f"Repository contains {len(file_list)} files.\n"
-        f"Detected Framework: {detected_framework}\n"
-        f"Detected Test Command: {test_command}\n"
-        f"Key files:\n" + "\n".join(f"  - {f}" for f in file_list[:15])
-    )
+    try:
+        analysis = await ks.analyze_repository(
+            workspace_path,
+            task_id=task_id,
+            expected_snapshot_id=state.get("knowledge_snapshot_id"),
+        )
+    except Exception as exc:
+        analysis_error = exc
+        outer_exc = exc
+        logger.warning(
+            f"[{task_id}] KnowledgeService analysis failed; falling back to legacy repository analysis: {exc}",
+            exc_info=True,
+        )
+    except BaseException as base_exc:
+        outer_exc = base_exc
+        raise
+    finally:
+        if owns_local_ks and ks is not None:
+            try:
+                await ks.close()
+            except BaseException as close_exc:
+                cleanup_error = close_exc
+                logger.error(
+                    f"[{task_id}] Failed closing temporary KnowledgeService; resources may remain open: {close_exc}",
+                    exc_info=True,
+                )
+                if outer_exc is None:
+                    raise
+                try:
+                    outer_exc.add_note(
+                        f"Temporary KnowledgeService cleanup also failed: {close_exc!r}"
+                    )
+                except Exception:
+                    pass
+
+    if analysis_error is not None:
+        return await _legacy_repository_analysis(
+            state,
+            context,
+            tool_context,
+            fallback_error=str(analysis_error),
+            cleanup_error=str(cleanup_error) if cleanup_error is not None else None,
+            knowledge_enabled=knowledge_enabled,
+            reuse_reason="legacy_fallback",
+            fallback_used=True,
+        )
+
+    assert analysis is not None
+    meta = analysis.metadata
+    okf_dir_str = str(meta.okf_dir) if meta.okf_dir is not None else None
 
     return {
         **state,
         "current_phase": WorkflowPhase.REPOSITORY_ANALYSIS.value,
-        "file_list": file_list,
-        "detected_framework": detected_framework,
-        "detected_test_command": test_command,
-        "repo_summary": summary,
+        "file_list": list(analysis.file_list),
+        "detected_framework": analysis.detected_framework,
+        "detected_test_command": analysis.detected_test_command,
+        "repo_summary": analysis.repo_summary,
+        "architectural_context": analysis.architectural_context,
+        "knowledge_snapshot_id": meta.snapshot_id,
+        "knowledge_content_fingerprint": meta.content_fingerprint,
+        "knowledge_okf_dir": okf_dir_str,
+        "knowledge_metadata": _serialize_knowledge_metadata(analysis),
     }
 
 
@@ -136,9 +312,29 @@ async def planning_node(state: GraphState, context: WorkflowContext) -> GraphSta
         ),
     )
 
+    raw_arch_ctx = state.get("architectural_context")
+    arch_ctx = raw_arch_ctx.strip() if isinstance(raw_arch_ctx, str) else ""
+    if arch_ctx:
+        raw_budget = getattr(context.settings, "knowledge_context_max_chars", 8000)
+        try:
+            budget = int(raw_budget)
+        except (TypeError, ValueError):
+            budget = 8000
+        if budget <= 0:
+            arch_ctx = ""
+        elif len(arch_ctx) > budget:
+            suffix = "\n...[truncated]"
+            if budget > len(suffix):
+                arch_ctx = arch_ctx[: budget - len(suffix)] + suffix
+            else:
+                arch_ctx = arch_ctx[:budget]
+
+    arch_section = f"ARCHITECTURAL CONTEXT:\n{arch_ctx}\n\n" if arch_ctx else ""
+
     prompt = (
         f"USER INSTRUCTION:\n{state['user_instruction']}\n\n"
         f"REPOSITORY CONTEXT:\n{state.get('repo_summary', '')}\n\n"
+        f"{arch_section}"
         f"AVAILABLE FILES:\n" + "\n".join(state.get("file_list", [])[:30])
     )
 

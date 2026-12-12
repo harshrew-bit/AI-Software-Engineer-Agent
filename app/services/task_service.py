@@ -3,17 +3,21 @@
 import asyncio
 import json
 import logging
+import threading
 import uuid
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional, Sequence, Set
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.config import get_settings
+from app.config import Settings, get_settings
 from app.database.repository import TaskRepository
 from app.database.session import get_session_factory
 from app.graph.state import GraphState
+from app.knowledge.service import KnowledgeService
 from app.llm.base import BaseLLMClient
 from app.llm.factory import get_llm_client
+from app.models.db_models import StepModel
 from app.models.enums import ApprovalStatus, TaskStatus, WorkflowPhase
 from app.models.state import AgentPlan, PendingApproval, TestExecutionSummary, ToolExecutionRecord
 from app.sandbox.factory import get_sandbox
@@ -32,6 +36,70 @@ from app.tools.registry import create_default_tool_registry
 logger = logging.getLogger(__name__)
 
 
+@dataclass
+class _KnowledgeRuntime:
+    """Single-event-loop runtime state for a TaskManagerService-managed KnowledgeService."""
+
+    owner_loop: asyncio.AbstractEventLoop
+    lock: asyncio.Lock
+    service: Optional[KnowledgeService] = None
+    owns_service: bool = False
+    initialized: bool = False
+    state: Literal["active", "closing", "closed", "close_failed"] = "active"
+    init_task: Optional[asyncio.Task[KnowledgeService]] = None
+    shutdown_task: Optional[asyncio.Task[None]] = None
+    last_close_error: Optional[BaseException] = None
+
+
+def _restore_approval_knowledge_snapshot(
+    steps: Sequence[StepModel],
+    *,
+    require_snapshot: bool,
+) -> Optional[str]:
+    """Restore and validate the minimal knowledge_snapshot_id dict from the latest StepModel row."""
+    ordered = sorted(steps, key=lambda s: (s.step_index, s.started_at, s.id))
+    if not ordered:
+        if require_snapshot:
+            raise ValueError("Task paused for approval has no persisted step snapshot")
+        return None
+
+    # Never fall back to an older step's snapshot if the latest step is missing or invalid.
+    latest_step = ordered[-1]
+    if latest_step.state_snapshot is None:
+        if require_snapshot:
+            raise ValueError(
+                f"Approval step '{latest_step.id}' is missing a persisted state_snapshot"
+            )
+        return None
+
+    try:
+        decoded = TaskRepository.decode_step_snapshot(latest_step.state_snapshot)
+    except (json.JSONDecodeError, TypeError, ValueError):
+        if require_snapshot:
+            raise
+        logger.warning(
+            "Ignoring malformed approval snapshot for step '%s' while knowledge is disabled.",
+            latest_step.id,
+        )
+        return None
+
+    if not isinstance(decoded, dict):
+        if require_snapshot:
+            raise ValueError(
+                f"Approval snapshot for step '{latest_step.id}' did not decode to a dictionary"
+            )
+        return None
+
+    snapshot_id = decoded.get("knowledge_snapshot_id")
+    if not isinstance(snapshot_id, str) or not snapshot_id.strip():
+        if require_snapshot:
+            raise ValueError(
+                f"Approval snapshot for step '{latest_step.id}' is missing a non-empty 'knowledge_snapshot_id'"
+            )
+        return None
+    return snapshot_id.strip()
+
+
 class TaskManagerService:
     """Service managing task lifecycles, database persistence, and background LangGraph workers."""
 
@@ -39,11 +107,265 @@ class TaskManagerService:
         self,
         llm_client: Optional[BaseLLMClient] = None,
         workspace_service: Optional[WorkspaceService] = None,
+        settings: Optional[Settings] = None,
+        knowledge_service: Optional[KnowledgeService] = None,
     ):
-        self.settings = get_settings()
+        self.settings = settings or get_settings()
         self.llm_client = llm_client or get_llm_client()
         self.workspace_service = workspace_service or WorkspaceService()
         self._active_tasks: Dict[str, asyncio.Task] = {}
+        self._runtime_guard = threading.Lock()
+        self._injected_knowledge_service: Optional[KnowledgeService] = knowledge_service
+        self._runtime: Optional[_KnowledgeRuntime] = None
+        self._approval_in_progress: Set[str] = set()
+
+    @property
+    def knowledge_service(self) -> Optional[KnowledgeService]:
+        """Return the currently bound KnowledgeService instance, if any."""
+        with self._runtime_guard:
+            return self._runtime.service if self._runtime is not None else None
+
+    def _get_or_init_runtime(
+        self,
+        *,
+        allow_create: bool,
+        for_shutdown: bool = False,
+    ) -> Optional[_KnowledgeRuntime]:
+        """Enforce single-event-loop ownership and inspect/initialize runtime state atomically."""
+        current_loop = asyncio.get_running_loop()
+        with self._runtime_guard:
+            rt = self._runtime
+            if rt is None or rt.state == "closed":
+                if not allow_create:
+                    return None
+                rt = _KnowledgeRuntime(
+                    owner_loop=current_loop,
+                    lock=asyncio.Lock(),
+                    state="active",
+                )
+                self._runtime = rt
+                return rt
+
+            if rt.owner_loop is not current_loop:
+                if rt.state == "close_failed":
+                    raise RuntimeError(
+                        "Previous KnowledgeService close failed on another event loop; "
+                        f"open resources may remain ({rt.last_close_error!r}); cannot reuse or "
+                        "replace from a different event loop"
+                    )
+                raise RuntimeError(
+                    "KnowledgeService runtime is bound to a different event loop and cannot "
+                    "be accessed or closed across loops"
+                )
+
+            if rt.state == "close_failed":
+                if for_shutdown:
+                    return rt
+                raise RuntimeError(
+                    "Previous KnowledgeService shutdown failed; open resources remain unresolved "
+                    f"({rt.last_close_error!r})"
+                )
+
+            if rt.state == "closing" and not for_shutdown:
+                raise RuntimeError("KnowledgeService runtime is closing")
+
+            return rt
+
+    async def _ensure_service_created(
+        self, rt: _KnowledgeRuntime
+    ) -> Optional[KnowledgeService]:
+        """Create or attach the loop-bound KnowledgeService while holding rt.lock."""
+        async with rt.lock:
+            if rt.state == "closing":
+                raise RuntimeError("KnowledgeService runtime is closing")
+            if rt.state == "close_failed":
+                raise RuntimeError(
+                    "Previous KnowledgeService shutdown failed; open resources remain unresolved"
+                )
+            if rt.state != "active":
+                raise RuntimeError(f"KnowledgeService runtime is in invalid state '{rt.state}'")
+
+            if rt.service is None:
+                if self._injected_knowledge_service is not None:
+                    rt.service = self._injected_knowledge_service
+                    rt.owns_service = False
+                else:
+                    rt.service = KnowledgeService(settings=self.settings)
+                    rt.owns_service = True
+            return rt.service
+
+    async def _initialize_runtime_service(
+        self, rt: _KnowledgeRuntime, ks: KnowledgeService
+    ) -> KnowledgeService:
+        """Execute KnowledgeService.initialize() once inside a shielded shared task."""
+        try:
+            if rt.owns_service:
+                await ks.initialize()
+        except BaseException:
+            with self._runtime_guard:
+                rt.initialized = False
+            raise
+        with self._runtime_guard:
+            rt.initialized = True
+        return ks
+
+    async def startup_knowledge_runtime(
+        self, *, initialize_service: bool = False
+    ) -> Optional[KnowledgeService]:
+        """Bind KnowledgeService lifecycle to the current event loop and optionally initialize it."""
+        rt = self._get_or_init_runtime(allow_create=True, for_shutdown=False)
+        assert rt is not None
+        current_loop = asyncio.get_running_loop()
+
+        init_task: Optional[asyncio.Task[KnowledgeService]] = None
+        async with rt.lock:
+            with self._runtime_guard:
+                state = rt.state
+            if state == "closing":
+                raise RuntimeError("KnowledgeService runtime is closing")
+            if state == "close_failed":
+                raise RuntimeError(
+                    "Previous KnowledgeService shutdown failed; open resources remain unresolved "
+                    f"({rt.last_close_error!r})"
+                )
+            if state != "active":
+                raise RuntimeError(f"KnowledgeService runtime is in invalid state '{state}'")
+
+            if rt.service is None:
+                if self._injected_knowledge_service is not None:
+                    rt.service = self._injected_knowledge_service
+                    rt.owns_service = False
+                else:
+                    rt.service = KnowledgeService(settings=self.settings)
+                    rt.owns_service = True
+
+            ks = rt.service
+            assert ks is not None
+            if not initialize_service:
+                return ks
+            if rt.initialized:
+                return ks
+
+            if rt.init_task is None or rt.init_task.done():
+                rt.init_task = current_loop.create_task(
+                    self._initialize_runtime_service(rt, ks),
+                    name="task-manager-knowledge-init",
+                )
+            init_task = rt.init_task
+
+        return await asyncio.shield(init_task)
+
+    async def acquire_knowledge_service(self) -> KnowledgeService:
+        """Obtain the owning-loop KnowledgeService, rejecting cross-loop or post-shutdown calls."""
+        rt = self._get_or_init_runtime(allow_create=True, for_shutdown=False)
+        assert rt is not None
+        ks = await self._ensure_service_created(rt)
+        assert ks is not None
+        return ks
+
+    async def _close_runtime_service(
+        self,
+        rt: _KnowledgeRuntime,
+        *,
+        init_task: Optional[asyncio.Task[KnowledgeService]] = None,
+    ) -> None:
+        """Await any shared init task to completion, execute KnowledgeService.close(), and retain errors."""
+        if init_task is not None and not init_task.done():
+            try:
+                await asyncio.shield(init_task)
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                # Startup callers observe init failures directly; shutdown proceeds to close rt.service cleanly.
+                pass
+
+        async with rt.lock:
+            ks = rt.service
+            owns_service = rt.owns_service
+
+        if ks is None or not owns_service:
+            with self._runtime_guard:
+                rt.service = None
+                rt.owns_service = False
+                rt.initialized = False
+                rt.init_task = None
+                rt.state = "closed"
+                rt.last_close_error = None
+            return
+
+        try:
+            await ks.close()
+        except BaseException as exc:
+            with self._runtime_guard:
+                rt.state = "close_failed"
+                rt.last_close_error = exc
+            raise
+
+        with self._runtime_guard:
+            rt.service = None
+            rt.owns_service = False
+            rt.initialized = False
+            rt.init_task = None
+            rt.state = "closed"
+            rt.last_close_error = None
+
+    async def shutdown_knowledge_runtime(self) -> None:
+        """Ensure a single shared shutdown task waits for any in-flight init and closes KnowledgeService."""
+        rt = self._get_or_init_runtime(allow_create=False, for_shutdown=True)
+        if rt is None:
+            return
+
+        current_loop = asyncio.get_running_loop()
+        async with rt.lock:
+            if rt.state == "closed":
+                return
+            with self._runtime_guard:
+                rt.state = "closing"
+            if rt.shutdown_task is None or rt.shutdown_task.done():
+                rt.shutdown_task = current_loop.create_task(
+                    self._close_runtime_service(rt, init_task=rt.init_task),
+                    name="task-manager-knowledge-shutdown",
+                )
+            shutdown_task = rt.shutdown_task
+
+        await asyncio.shield(shutdown_task)
+
+    async def _acquire_workflow_knowledge_service(self) -> Optional[KnowledgeService]:
+        """Acquire shared KnowledgeService for an active workflow, without creating ephemeral instances on shutdown."""
+        current_loop = asyncio.get_running_loop()
+        with self._runtime_guard:
+            rt = self._runtime
+            if rt is not None:
+                if rt.owner_loop is not current_loop:
+                    raise RuntimeError(
+                        "KnowledgeService runtime is bound to a different event loop and cannot "
+                        "be accessed across loops"
+                    )
+                if rt.state in ("closing", "close_failed"):
+                    logger.warning(
+                        "KnowledgeService runtime is in state '%s'; running workflow with "
+                        "lightweight legacy fallback (allow_ephemeral_knowledge=False).",
+                        rt.state,
+                    )
+                    return None
+        try:
+            return await self.acquire_knowledge_service()
+        except RuntimeError as exc:
+            with self._runtime_guard:
+                rt_after = self._runtime
+                is_same_loop_closing = (
+                    rt_after is not None
+                    and rt_after.owner_loop is current_loop
+                    and rt_after.state in ("closing", "close_failed")
+                )
+            if is_same_loop_closing:
+                logger.warning(
+                    "KnowledgeService runtime entered closing state during acquisition (%s); "
+                    "using lightweight legacy fallback without ephemeral instantiation.",
+                    exc,
+                )
+                return None
+            raise
 
     async def create_and_start_task(
         self,
@@ -157,11 +479,15 @@ class TaskManagerService:
                 )
 
                 tool_registry = create_default_tool_registry()
+                knowledge_svc = await self._acquire_workflow_knowledge_service()
                 from app.graph.builder import build_agent_graph
                 app = build_agent_graph(
                     llm_client=self.llm_client,
                     tool_registry=tool_registry,
                     repository=repo,
+                    settings=self.settings,
+                    knowledge_service=knowledge_svc,
+                    allow_ephemeral_knowledge=False,
                 )
 
                 if initial_graph_state:
@@ -209,18 +535,56 @@ class TaskManagerService:
                     task_phase = WorkflowPhase.FINISHED
                     error_msg = None
 
-                await repo.update_task_phase(
-                    task_id=task_id,
-                    phase=task_phase,
-                    status=task_status,
-                    plan=plan_obj,
-                    retry_count=final_state.get("retry_count", 0),
-                    commit_sha=commit_sha,
-                    pull_request_url=pull_request_url,
-                    modified_files=modified_files,
-                    test_results=test_results,
-                    error_message=error_msg,
-                )
+                if task_status == TaskStatus.PAUSED_FOR_APPROVAL:
+                    knowledge_enabled = bool(getattr(self.settings, "knowledge_enabled", True))
+                    pause_snapshot_id = final_state.get("knowledge_snapshot_id")
+                    if knowledge_enabled:
+                        if not isinstance(pause_snapshot_id, str) or not pause_snapshot_id.strip():
+                            raise ValueError(
+                                "Cannot transition task to PAUSED_FOR_APPROVAL without a valid "
+                                "non-empty 'knowledge_snapshot_id' while knowledge_enabled=True"
+                            )
+                        await repo.pause_task_for_approval(
+                            task_id=task_id,
+                            step_id=f"step_{uuid.uuid4().hex[:12]}",
+                            node_name="coding",
+                            phase=task_phase,
+                            plan=plan_obj,
+                            retry_count=final_state.get("retry_count", 0),
+                            commit_sha=commit_sha,
+                            pull_request_url=pull_request_url,
+                            modified_files=modified_files,
+                            test_results=test_results,
+                            error_message=error_msg,
+                            state_snapshot={"knowledge_snapshot_id": pause_snapshot_id.strip()},
+                        )
+                    else:
+                        # Explicit lightweight behavior when knowledge is disabled: no snapshot required or invented.
+                        await repo.update_task_phase(
+                            task_id=task_id,
+                            phase=task_phase,
+                            status=task_status,
+                            plan=plan_obj,
+                            retry_count=final_state.get("retry_count", 0),
+                            commit_sha=commit_sha,
+                            pull_request_url=pull_request_url,
+                            modified_files=modified_files,
+                            test_results=test_results,
+                            error_message=error_msg,
+                        )
+                else:
+                    await repo.update_task_phase(
+                        task_id=task_id,
+                        phase=task_phase,
+                        status=task_status,
+                        plan=plan_obj,
+                        retry_count=final_state.get("retry_count", 0),
+                        commit_sha=commit_sha,
+                        pull_request_url=pull_request_url,
+                        modified_files=modified_files,
+                        test_results=test_results,
+                        error_message=error_msg,
+                    )
 
             if task_status == TaskStatus.COMPLETED:
                 await global_event_bus.publish(
@@ -386,187 +750,204 @@ class TaskManagerService:
         session: AsyncSession,
     ) -> bool:
         """Resolve a human-in-the-loop approval checkpoint and resume workflow."""
-        # 1. Prevent duplicate concurrent executions
-        active_bg = self._active_tasks.get(task_id)
-        if active_bg and not active_bg.done():
-            logger.warning(f"Task '{task_id}' already has an active execution in progress.")
-            return False
+        # 1. Prevent duplicate concurrent executions and concurrent approval resolution
+        with self._runtime_guard:
+            if task_id in self._approval_in_progress:
+                logger.warning(f"Task '{task_id}' approval resolution is already in progress.")
+                return False
+            active_bg = self._active_tasks.get(task_id)
+            if active_bg and not active_bg.done():
+                logger.warning(f"Task '{task_id}' already has an active execution in progress.")
+                return False
+            self._approval_in_progress.add(task_id)
 
-        repo = TaskRepository(session)
-        task = await repo.get_task(task_id, include_relations=True)
-        if not task:
-            logger.warning(f"Task '{task_id}' not found for approval resolution.")
-            return False
-
-        if task.status != TaskStatus.PAUSED_FOR_APPROVAL.value:
-            logger.warning(
-                f"Task '{task_id}' is in status '{task.status}', cannot resolve approval unless '{TaskStatus.PAUSED_FOR_APPROVAL.value}'."
-            )
-            return False
-
-        # 2. Resolve the approval request record in the database
-        approval = await repo.resolve_approval_request(
-            approval_id=approval_id,
-            approved=approved,
-            reviewer_feedback=feedback,
-        )
-        if not approval:
-            logger.warning(f"Approval request '{approval_id}' not found for task '{task_id}'.")
-            return False
-
-        # 3. Publish approval_resolved event
-        await global_event_bus.publish(
-            task_id,
-            TaskEvent(
-                task_id=task_id,
-                event_type="approval_resolved",
-                phase=WorkflowPhase.CODING,
-                message=f"Human approval resolved: {'APPROVED' if approved else 'REJECTED'}",
-                data={"approval_id": approval_id, "approved": approved, "feedback": feedback},
-            ),
-        )
-
-        # 4. Reconstruct tool history & modified files from DB
-        tool_history: List[Dict[str, Any]] = []
-        for tc in task.tool_calls or []:
-            tool_history.append({
-                "tool_name": tc.tool_name,
-                "call_id": tc.id,
-                "success": (tc.error is None or tc.error == ""),
-                "output": tc.output_result,
-                "error": tc.error,
-                "requires_approval": tc.requires_approval,
-                "approval_status": tc.approval_status,
-                "execution_time_ms": tc.execution_time_ms,
-            })
-
-        modified_files_list = json.loads(task.modified_files_json) if task.modified_files_json else []
-        modified_files_set = set(modified_files_list)
-        plan_dict = json.loads(task.plan_json) if task.plan_json else None
-        test_results = json.loads(task.test_results_json) if task.test_results_json else []
-
-        workspace_path = Path(task.workspace_path)
-        git_manager = GitWorkspaceManager(task_id=task_id, workspace_path=workspace_path)
-        sandbox = get_sandbox(workspace_path=workspace_path)
-        tool_registry = create_default_tool_registry()
-        tool_context = ToolExecutionContext(
-            task_id=task_id,
-            workspace_path=workspace_path,
-            git_manager=git_manager,
-            sandbox=sandbox,
-            settings=get_settings(),
-            repository=repo,
-        )
-
-        # 5. Handle action execution (if approved) or rejection note (if rejected)
-        raw_payload = {}
-        if approval.action_payload:
-            try:
-                raw_payload = json.loads(approval.action_payload) if isinstance(approval.action_payload, str) else approval.action_payload
-            except Exception:
-                raw_payload = {}
-
-        if approved:
-            # Execute the approved dangerous tool with bypass_approval=True
-            logger.info(f"Executing approved tool '{approval.tool_name}' for task '{task_id}'")
-            tool_res = await tool_registry.dispatch(
-                tool_name=approval.tool_name,
-                arguments=raw_payload,
-                context=tool_context,
-                bypass_approval=True,
-            )
-            tool_history.append(tool_res.model_dump())
-
-            if approval.tool_name in ("create_file", "modify_file", "delete_file"):
-                target_f = raw_payload.get("file_path")
-                if target_f:
-                    modified_files_set.add(target_f)
-
-            await global_event_bus.publish(
-                task_id,
-                TaskEvent(
-                    task_id=task_id,
-                    event_type="tool_execution",
-                    phase=WorkflowPhase.CODING,
-                    message=f"Executed approved {approval.tool_name} (success={tool_res.success})",
-                    data={
-                        "tool_name": approval.tool_name,
-                        "success": tool_res.success,
-                        "requires_approval": False,
-                        "execution_time_ms": tool_res.execution_time_ms,
-                    },
-                ),
-            )
-        else:
-            # Rejection handling
-            reject_msg = f"Action rejected by reviewer: {feedback or 'No feedback provided'}"
-            tool_history.append({
-                "tool_name": approval.tool_name,
-                "call_id": f"rejected_{approval_id}",
-                "success": False,
-                "output": None,
-                "error": reject_msg,
-                "requires_approval": False,
-                "approval_status": "rejected",
-                "execution_time_ms": 0.0,
-            })
-            await global_event_bus.publish(
-                task_id,
-                TaskEvent(
-                    task_id=task_id,
-                    event_type="tool_execution",
-                    phase=WorkflowPhase.CODING,
-                    message=f"Tool execution rejected: {approval.tool_name}",
-                    data={
-                        "tool_name": approval.tool_name,
-                        "success": False,
-                        "error": reject_msg,
-                    },
-                ),
-            )
-
-        # Inspect git status for modified files
         try:
-            status = git_manager.get_status()
-            for f in status.get("modified", []) + status.get("untracked", []):
-                modified_files_set.add(f)
-        except Exception:
-            pass
+            repo = TaskRepository(session)
+            task = await repo.get_task(task_id, include_relations=True)
+            if not task:
+                logger.warning(f"Task '{task_id}' not found for approval resolution.")
+                return False
 
-        # 6. Build initial state for resumed workflow
-        initial_graph_state: GraphState = {
-            "task_id": task.id,
-            "repository_url": task.repository_url,
-            "base_branch": task.base_branch,
-            "working_branch": task.working_branch,
-            "workspace_path": task.workspace_path,
-            "user_instruction": task.user_instruction,
-            "current_phase": WorkflowPhase.CODING.value,
-            "plan": plan_dict,
-            "tool_history": tool_history,
-            "modified_files": sorted(list(modified_files_set)),
-            "test_results": test_results,
-            "max_retries": task.max_retries,
-            "retry_count": task.retry_count,
-            "pending_approval": None,
-        }
+            if task.status != TaskStatus.PAUSED_FOR_APPROVAL.value:
+                logger.warning(
+                    f"Task '{task_id}' is in status '{task.status}', cannot resolve approval unless '{TaskStatus.PAUSED_FOR_APPROVAL.value}'."
+                )
+                return False
 
-        # 7. Launch resumed workflow in the background
-        bg_task = asyncio.create_task(
-            self._execute_workflow(
-                task_id=task.id,
-                repository_url=task.repository_url,
-                user_instruction=task.user_instruction,
-                workspace_path=task.workspace_path,
-                base_branch=task.base_branch,
-                working_branch=task.working_branch,
-                max_retries=task.max_retries,
-                is_resumption=True,
-                initial_graph_state=initial_graph_state,
+            # Restore and validate approval snapshot BEFORE mutating approval state or spawning resume
+            require_snapshot = bool(getattr(self.settings, "knowledge_enabled", True))
+            restored_snapshot_id = _restore_approval_knowledge_snapshot(
+                task.steps or [],
+                require_snapshot=require_snapshot,
             )
-        )
-        self._active_tasks[task_id] = bg_task
-        return True
+
+            # 2. Resolve the approval request record in the database
+            approval = await repo.resolve_approval_request(
+                approval_id=approval_id,
+                approved=approved,
+                reviewer_feedback=feedback,
+            )
+            if not approval:
+                logger.warning(f"Approval request '{approval_id}' not found for task '{task_id}'.")
+                return False
+
+            # 3. Publish approval_resolved event
+            await global_event_bus.publish(
+                task_id,
+                TaskEvent(
+                    task_id=task_id,
+                    event_type="approval_resolved",
+                    phase=WorkflowPhase.CODING,
+                    message=f"Human approval resolved: {'APPROVED' if approved else 'REJECTED'}",
+                    data={"approval_id": approval_id, "approved": approved, "feedback": feedback},
+                ),
+            )
+
+            # 4. Reconstruct tool history & modified files from DB
+            tool_history: List[Dict[str, Any]] = []
+            for tc in task.tool_calls or []:
+                tool_history.append({
+                    "tool_name": tc.tool_name,
+                    "call_id": tc.id,
+                    "success": (tc.error is None or tc.error == ""),
+                    "output": tc.output_result,
+                    "error": tc.error,
+                    "requires_approval": tc.requires_approval,
+                    "approval_status": tc.approval_status,
+                    "execution_time_ms": tc.execution_time_ms,
+                })
+
+            modified_files_list = json.loads(task.modified_files_json) if task.modified_files_json else []
+            modified_files_set = set(modified_files_list)
+            plan_dict = json.loads(task.plan_json) if task.plan_json else None
+            test_results = json.loads(task.test_results_json) if task.test_results_json else []
+
+            workspace_path = Path(task.workspace_path)
+            git_manager = GitWorkspaceManager(task_id=task_id, workspace_path=workspace_path)
+            sandbox = get_sandbox(workspace_path=workspace_path)
+            tool_registry = create_default_tool_registry()
+            tool_context = ToolExecutionContext(
+                task_id=task_id,
+                workspace_path=workspace_path,
+                git_manager=git_manager,
+                sandbox=sandbox,
+                settings=self.settings,
+                repository=repo,
+            )
+
+            # 5. Handle action execution (if approved) or rejection note (if rejected)
+            raw_payload = {}
+            if approval.action_payload:
+                try:
+                    raw_payload = json.loads(approval.action_payload) if isinstance(approval.action_payload, str) else approval.action_payload
+                except Exception:
+                    raw_payload = {}
+
+            if approved:
+                # Execute the approved dangerous tool with bypass_approval=True
+                logger.info(f"Executing approved tool '{approval.tool_name}' for task '{task_id}'")
+                tool_res = await tool_registry.dispatch(
+                    tool_name=approval.tool_name,
+                    arguments=raw_payload,
+                    context=tool_context,
+                    bypass_approval=True,
+                )
+                tool_history.append(tool_res.model_dump())
+
+                if approval.tool_name in ("create_file", "modify_file", "delete_file"):
+                    target_f = raw_payload.get("file_path")
+                    if target_f:
+                        modified_files_set.add(target_f)
+
+                await global_event_bus.publish(
+                    task_id,
+                    TaskEvent(
+                        task_id=task_id,
+                        event_type="tool_execution",
+                        phase=WorkflowPhase.CODING,
+                        message=f"Executed approved {approval.tool_name} (success={tool_res.success})",
+                        data={
+                            "tool_name": approval.tool_name,
+                            "success": tool_res.success,
+                            "requires_approval": False,
+                            "execution_time_ms": tool_res.execution_time_ms,
+                        },
+                    ),
+                )
+            else:
+                # Rejection handling
+                reject_msg = f"Action rejected by reviewer: {feedback or 'No feedback provided'}"
+                tool_history.append({
+                    "tool_name": approval.tool_name,
+                    "call_id": f"rejected_{approval_id}",
+                    "success": False,
+                    "output": None,
+                    "error": reject_msg,
+                    "requires_approval": False,
+                    "approval_status": "rejected",
+                    "execution_time_ms": 0.0,
+                })
+                await global_event_bus.publish(
+                    task_id,
+                    TaskEvent(
+                        task_id=task_id,
+                        event_type="tool_execution",
+                        phase=WorkflowPhase.CODING,
+                        message=f"Tool execution rejected: {approval.tool_name}",
+                        data={
+                            "tool_name": approval.tool_name,
+                            "success": False,
+                            "error": reject_msg,
+                        },
+                    ),
+                )
+
+            # Inspect git status for modified files
+            try:
+                status = git_manager.get_status()
+                for f in status.get("modified", []) + status.get("untracked", []):
+                    modified_files_set.add(f)
+            except Exception:
+                pass
+
+            # 6. Build initial state for resumed workflow
+            initial_graph_state: GraphState = {
+                "task_id": task.id,
+                "repository_url": task.repository_url,
+                "base_branch": task.base_branch,
+                "working_branch": task.working_branch,
+                "workspace_path": task.workspace_path,
+                "user_instruction": task.user_instruction,
+                "current_phase": WorkflowPhase.CODING.value,
+                "plan": plan_dict,
+                "tool_history": tool_history,
+                "modified_files": sorted(list(modified_files_set)),
+                "test_results": test_results,
+                "max_retries": task.max_retries,
+                "retry_count": task.retry_count,
+                "pending_approval": None,
+                "knowledge_snapshot_id": restored_snapshot_id,
+            }
+
+            # 7. Launch resumed workflow in the background
+            bg_task = asyncio.create_task(
+                self._execute_workflow(
+                    task_id=task.id,
+                    repository_url=task.repository_url,
+                    user_instruction=task.user_instruction,
+                    workspace_path=task.workspace_path,
+                    base_branch=task.base_branch,
+                    working_branch=task.working_branch,
+                    max_retries=task.max_retries,
+                    is_resumption=True,
+                    initial_graph_state=initial_graph_state,
+                )
+            )
+            self._active_tasks[task_id] = bg_task
+            return True
+        finally:
+            with self._runtime_guard:
+                self._approval_in_progress.discard(task_id)
 
     async def cancel_task(self, task_id: str, session: AsyncSession) -> bool:
         """Cancel an active task."""

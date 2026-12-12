@@ -1,5 +1,7 @@
 """Integration tests for FastAPI REST API endpoints."""
 
+import asyncio
+from typing import Dict, List
 import pytest
 from httpx import ASGITransport, AsyncClient
 
@@ -9,12 +11,13 @@ from app.llm.mock import MockLLMClient
 from app.main import app
 from app.agents.schemas import PlanGenerationOutput, ReviewSummaryOutput
 from app.models.state import PlanStep
+from app.services.workspace_service import WorkspaceService
 import app.database.session as db_session
 
 
 @pytest.fixture(autouse=True)
 async def setup_test_app(tmp_path):
-    """Ensure database schema is created and inject MockLLM client into task service."""
+    """Ensure database schema is created and isolate task_service per test."""
     db_session._engine = None
     db_session._session_factory = None
     await init_db()
@@ -36,7 +39,77 @@ async def setup_test_app(tmp_path):
             is_ready_for_commit=True,
         ),
     )
+
+    orig_llm = task_service.llm_client
+    orig_settings = task_service.settings
+    orig_workspace_service = task_service.workspace_service
+    orig_execute_workflow = task_service._execute_workflow
+    pre_existing_tasks: Dict[str, asyncio.Task] = dict(task_service._active_tasks)
+    pre_existing_ids = {id(t) for t in pre_existing_tasks.values()}
+    tracked_tasks: List[asyncio.Task] = []
+
+    async def _tracked_execute_workflow(*args, **kwargs):
+        cur = asyncio.current_task()
+        if cur is not None and id(cur) not in pre_existing_ids:
+            tracked_tasks.append(cur)
+        return await orig_execute_workflow(*args, **kwargs)
+
+    isolated_workspaces = tmp_path / "workspaces"
     task_service.llm_client = mock_llm
+    task_service.settings = orig_settings.model_copy(
+        update={
+            "workspaces_root": isolated_workspaces,
+            "knowledge_database_url": f"sqlite+aiosqlite:///{tmp_path / 'knowledge.db'}",
+            "knowledge_okf_root": tmp_path / "knowledge_okf",
+        }
+    )
+    task_service.workspace_service = WorkspaceService(root_dir=isolated_workspaces)
+    task_service._execute_workflow = _tracked_execute_workflow  # type: ignore[method-assign]
+
+    try:
+        yield
+    finally:
+        task_errors: List[BaseException] = []
+        try:
+            for tid, bg_task in list(task_service._active_tasks.items()):
+                if pre_existing_tasks.get(tid) is not bg_task and id(bg_task) not in pre_existing_ids:
+                    tracked_tasks.append(bg_task)
+
+            unique_tasks: List[asyncio.Task] = []
+            seen_task_ids = set(pre_existing_ids)
+            for bg_task in tracked_tasks:
+                obj_id = id(bg_task)
+                if obj_id not in seen_task_ids:
+                    seen_task_ids.add(obj_id)
+                    unique_tasks.append(bg_task)
+
+            for bg_task in unique_tasks:
+                if not bg_task.done():
+                    bg_task.cancel()
+
+            if unique_tasks:
+                results = await asyncio.gather(*unique_tasks, return_exceptions=True)
+                for res in results:
+                    if isinstance(res, BaseException) and not isinstance(res, asyncio.CancelledError):
+                        task_errors.append(res)
+        finally:
+            task_service._execute_workflow = orig_execute_workflow  # type: ignore[method-assign]
+            task_service.workspace_service = orig_workspace_service
+            task_service.settings = orig_settings
+            task_service.llm_client = orig_llm
+
+        try:
+            await task_service.shutdown_knowledge_runtime()
+        except BaseException as shutdown_exc:
+            for err in task_errors:
+                try:
+                    shutdown_exc.add_note(f"Test background task error: {err!r}")
+                except Exception:
+                    pass
+            raise
+
+        if task_errors:
+            raise task_errors[0]
 
 
 @pytest.mark.asyncio

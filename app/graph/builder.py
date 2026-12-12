@@ -17,6 +17,7 @@ from app.graph.nodes import (
     testing_node,
 )
 from app.graph.state import GraphState
+from app.knowledge.service import KnowledgeService
 from app.llm.base import BaseLLMClient
 from app.tools.registry import ToolRegistry
 
@@ -29,6 +30,8 @@ def build_agent_graph(
     repository: Optional[Any] = None,
     checkpointer: Optional[Any] = None,
     settings: Optional[Any] = None,
+    knowledge_service: Optional[KnowledgeService] = None,
+    allow_ephemeral_knowledge: bool = True,
 ):
     """Construct and compile the autonomous software engineering LangGraph state machine."""
     context = WorkflowContext(
@@ -36,6 +39,8 @@ def build_agent_graph(
         tool_registry=tool_registry,
         repository=repository,
         settings=settings,
+        knowledge_service=knowledge_service,
+        allow_ephemeral_knowledge=allow_ephemeral_knowledge,
     )
     workflow = StateGraph(GraphState)
 

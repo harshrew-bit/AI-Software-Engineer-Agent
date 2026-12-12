@@ -29,6 +29,11 @@ class GraphState(TypedDict, total=False):
     detected_framework: Optional[str]
     detected_test_command: Optional[str]
     repo_summary: str
+    architectural_context: Optional[str]
+    knowledge_snapshot_id: Optional[str]
+    knowledge_content_fingerprint: Optional[str]
+    knowledge_okf_dir: Optional[str]
+    knowledge_metadata: Optional[Dict[str, Any]]
 
     # Planning
     plan: Optional[Dict[str, Any]]

@@ -1,9 +1,11 @@
 """Database repository pattern for tasks, steps, tool calls, and approvals."""
 
+import asyncio
 import json
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
-from sqlalchemy import desc, select
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+from sqlalchemy import desc, func, select, update
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -20,6 +22,30 @@ from app.models.state import AgentPlan, ToolExecutionRecord
 def utc_now() -> datetime:
     """Return timezone-aware current UTC datetime."""
     return datetime.now(timezone.utc)
+
+
+def _encode_step_snapshot(state_snapshot: Optional[Dict[str, Any]]) -> Optional[str]:
+    """Validate that a step snapshot is a dict (or None) and encode it once as JSON text."""
+    if state_snapshot is None:
+        return None
+    if not isinstance(state_snapshot, dict):
+        raise TypeError(
+            f"StepModel state_snapshot must be a dict or None, got {type(state_snapshot).__name__}"
+        )
+    return json.dumps(state_snapshot)
+
+
+def _is_retryable_step_allocation_error(exc: Exception) -> bool:
+    """Return True for transient concurrency collisions on SQLite (task_id, step_index) allocation."""
+    msg = str(exc).lower()
+    if isinstance(exc, OperationalError):
+        return "locked" in msg or "busy" in msg
+    if isinstance(exc, IntegrityError):
+        return (
+            "uq_task_steps_task_step_index" in msg
+            or "task_steps.task_id, task_steps.step_index" in msg
+        )
+    return False
 
 
 class TaskRepository:
@@ -55,9 +81,17 @@ class TaskRepository:
         await self.session.refresh(task)
         return task
 
-    async def get_task(self, task_id: str, include_relations: bool = False) -> Optional[TaskModel]:
+    async def get_task(
+        self,
+        task_id: str,
+        include_relations: bool = False,
+        *,
+        populate_existing: bool = False,
+    ) -> Optional[TaskModel]:
         """Fetch a task by ID."""
         stmt = select(TaskModel).where(TaskModel.id == task_id)
+        if populate_existing:
+            stmt = stmt.execution_options(populate_existing=True)
         if include_relations:
             stmt = stmt.options(
                 selectinload(TaskModel.steps),
@@ -89,6 +123,42 @@ class TaskRepository:
         result = await self.session.execute(stmt)
         return list(result.scalars().all())
 
+    @staticmethod
+    def _build_task_phase_values(
+        *,
+        phase: WorkflowPhase,
+        status: Optional[TaskStatus] = None,
+        plan: Optional[AgentPlan] = None,
+        retry_count: Optional[int] = None,
+        commit_sha: Optional[str] = None,
+        pull_request_url: Optional[str] = None,
+        modified_files: Optional[List[str]] = None,
+        test_results: Optional[List[Dict[str, Any]]] = None,
+        error_message: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Build column update dict for task phase/status transitions."""
+        values: Dict[str, Any] = {
+            "current_phase": phase.value,
+            "updated_at": utc_now(),
+        }
+        if status:
+            values["status"] = status.value
+        if plan:
+            values["plan_json"] = plan.model_dump_json()
+        if retry_count is not None:
+            values["retry_count"] = retry_count
+        if commit_sha:
+            values["commit_sha"] = commit_sha
+        if pull_request_url is not None:
+            values["pull_request_url"] = pull_request_url
+        if modified_files is not None:
+            values["modified_files_json"] = json.dumps(modified_files)
+        if test_results is not None:
+            values["test_results_json"] = json.dumps(test_results)
+        if error_message:
+            values["error_message"] = error_message
+        return values
+
     async def update_task_phase(
         self,
         task_id: str,
@@ -101,33 +171,33 @@ class TaskRepository:
         modified_files: Optional[List[str]] = None,
         test_results: Optional[List[Dict[str, Any]]] = None,
         error_message: Optional[str] = None,
+        *,
+        commit: bool = True,
     ) -> Optional[TaskModel]:
         """Update task phase, status, or deliverables."""
         task = await self.get_task(task_id)
         if not task:
             return None
 
-        task.current_phase = phase.value
-        if status:
-            task.status = status.value
-        if plan:
-            task.plan_json = plan.model_dump_json()
-        if retry_count is not None:
-            task.retry_count = retry_count
-        if commit_sha:
-            task.commit_sha = commit_sha
-        if pull_request_url is not None:
-            task.pull_request_url = pull_request_url
-        if modified_files is not None:
-            task.modified_files_json = json.dumps(modified_files)
-        if test_results is not None:
-            task.test_results_json = json.dumps(test_results)
-        if error_message:
-            task.error_message = error_message
+        values = self._build_task_phase_values(
+            phase=phase,
+            status=status,
+            plan=plan,
+            retry_count=retry_count,
+            commit_sha=commit_sha,
+            pull_request_url=pull_request_url,
+            modified_files=modified_files,
+            test_results=test_results,
+            error_message=error_message,
+        )
+        for field_name, field_val in values.items():
+            setattr(task, field_name, field_val)
 
-        task.updated_at = utc_now()
-        await self.session.commit()
-        await self.session.refresh(task)
+        if commit:
+            await self.session.commit()
+            await self.session.refresh(task)
+        else:
+            await self.session.flush()
         return task
 
     async def record_tool_call(
@@ -169,20 +239,236 @@ class TaskRepository:
         phase: WorkflowPhase,
         step_index: int,
         state_snapshot: Optional[Dict[str, Any]] = None,
+        *,
+        commit: bool = True,
     ) -> StepModel:
         """Record workflow step transition."""
+        encoded_snapshot = _encode_step_snapshot(state_snapshot)
         step = StepModel(
             id=step_id,
             task_id=task_id,
             node_name=node_name,
             phase=phase.value,
             step_index=step_index,
-            state_snapshot=json.dumps(state_snapshot) if state_snapshot else None,
+            state_snapshot=encoded_snapshot,
         )
         self.session.add(step)
-        await self.session.commit()
-        await self.session.refresh(step)
+        if commit:
+            await self.session.commit()
+            await self.session.refresh(step)
+        else:
+            await self.session.flush()
         return step
+
+    async def _acquire_task_write_lock(self, task_id: str) -> None:
+        """Touch parent TaskModel row to acquire a per-task write lock before MAX(step_index)."""
+        upd = await self.session.execute(
+            update(TaskModel)
+            .where(TaskModel.id == task_id)
+            .values(updated_at=utc_now())
+            .execution_options(synchronize_session=False)
+        )
+        if (upd.rowcount or 0) == 0:
+            raise ValueError(f"Task '{task_id}' not found")
+
+    async def _allocate_next_step_index(self, task_id: str) -> int:
+        """Return next sequential step_index within an active write-locked transaction."""
+        stmt = select(func.coalesce(func.max(StepModel.step_index), -1) + 1).where(
+            StepModel.task_id == task_id
+        )
+        return int((await self.session.execute(stmt)).scalar_one())
+
+    async def record_next_step(
+        self,
+        step_id: str,
+        task_id: str,
+        node_name: str,
+        phase: WorkflowPhase,
+        state_snapshot: Optional[Dict[str, Any]] = None,
+        *,
+        commit: bool = True,
+        _write_lock_held: bool = False,
+        max_attempts: int = 8,
+    ) -> StepModel:
+        """Transactionally allocate the next step_index for task_id and persist StepModel."""
+        encoded_snapshot = _encode_step_snapshot(state_snapshot)
+
+        if not commit:
+            if not _write_lock_held:
+                await self._acquire_task_write_lock(task_id)
+            next_index = await self._allocate_next_step_index(task_id)
+            step = StepModel(
+                id=step_id,
+                task_id=task_id,
+                node_name=node_name,
+                phase=phase.value,
+                step_index=next_index,
+                state_snapshot=encoded_snapshot,
+            )
+            self.session.add(step)
+            await self.session.flush()
+            return step
+
+        last_exc: Optional[Exception] = None
+        for attempt in range(max_attempts):
+            try:
+                if not _write_lock_held:
+                    await self._acquire_task_write_lock(task_id)
+                next_index = await self._allocate_next_step_index(task_id)
+                step = StepModel(
+                    id=step_id,
+                    task_id=task_id,
+                    node_name=node_name,
+                    phase=phase.value,
+                    step_index=next_index,
+                    state_snapshot=encoded_snapshot,
+                )
+                self.session.add(step)
+                await self.session.commit()
+                await self.session.refresh(step)
+                return step
+            except (IntegrityError, OperationalError) as exc:
+                await self.session.rollback()
+                if not _is_retryable_step_allocation_error(exc) or attempt + 1 >= max_attempts:
+                    raise
+                last_exc = exc
+                await asyncio.sleep(0.005 * (attempt + 1))
+
+        assert last_exc is not None
+        raise last_exc
+
+    async def pause_task_for_approval(
+        self,
+        task_id: str,
+        *,
+        step_id: str,
+        node_name: str = "coding",
+        phase: WorkflowPhase = WorkflowPhase.CODING,
+        plan: Optional[AgentPlan] = None,
+        retry_count: Optional[int] = None,
+        commit_sha: Optional[str] = None,
+        pull_request_url: Optional[str] = None,
+        modified_files: Optional[List[str]] = None,
+        test_results: Optional[List[Dict[str, Any]]] = None,
+        error_message: Optional[str] = None,
+        state_snapshot: Dict[str, Any],
+    ) -> Tuple[Optional[TaskModel], Optional[StepModel]]:
+        """Atomically transition task to PAUSED_FOR_APPROVAL and insert its step snapshot in one transaction."""
+        if not isinstance(state_snapshot, dict):
+            raise TypeError(
+                f"pause_task_for_approval requires a dict state_snapshot, got {type(state_snapshot).__name__}"
+            )
+        snapshot_id = state_snapshot.get("knowledge_snapshot_id")
+        if not isinstance(snapshot_id, str) or not snapshot_id.strip():
+            raise ValueError(
+                "pause_task_for_approval requires state_snapshot['knowledge_snapshot_id'] "
+                "to be a non-empty string"
+            )
+        _encode_step_snapshot(state_snapshot)
+        values = self._build_task_phase_values(
+            phase=phase,
+            status=TaskStatus.PAUSED_FOR_APPROVAL,
+            plan=plan,
+            retry_count=retry_count,
+            commit_sha=commit_sha,
+            pull_request_url=pull_request_url,
+            modified_files=modified_files,
+            test_results=test_results,
+            error_message=error_message,
+        )
+
+        step: Optional[StepModel] = None
+        try:
+            upd = await self.session.execute(
+                update(TaskModel)
+                .where(TaskModel.id == task_id)
+                .values(**values)
+                .execution_options(synchronize_session=False)
+            )
+            if (upd.rowcount or 0) == 0:
+                await self.session.rollback()
+                return None, None
+
+            step = await self.record_next_step(
+                step_id=step_id,
+                task_id=task_id,
+                node_name=node_name,
+                phase=phase,
+                state_snapshot=state_snapshot,
+                commit=False,
+                _write_lock_held=True,
+            )
+
+            await self.session.commit()
+        except Exception:
+            await self.session.rollback()
+            raise
+
+        task = await self.get_task(task_id, populate_existing=True)
+        if step is not None:
+            await self.session.refresh(step)
+        return task, step
+
+    @staticmethod
+    def decode_step_snapshot(
+        raw_snapshot: Optional[Union[str, Dict[str, Any]]],
+    ) -> Optional[Dict[str, Any]]:
+        """Parse persisted StepModel.state_snapshot into a Python dict."""
+        if raw_snapshot is None:
+            return None
+        if isinstance(raw_snapshot, dict):
+            return dict(raw_snapshot)
+        if isinstance(raw_snapshot, str):
+            parsed = json.loads(raw_snapshot)
+            if not isinstance(parsed, dict):
+                raise ValueError(
+                    f"Decoded StepModel state_snapshot must be a dict, got {type(parsed).__name__}"
+                )
+            return parsed
+        raise TypeError(
+            f"Unsupported StepModel state_snapshot type: {type(raw_snapshot).__name__}"
+        )
+
+    @classmethod
+    def extract_latest_step_snapshot(
+        cls,
+        steps: Sequence[StepModel],
+        *,
+        required_key: Optional[str] = "knowledge_snapshot_id",
+    ) -> Optional[Dict[str, Any]]:
+        """Deterministically sort StepModel rows and return the latest matching snapshot dict."""
+        ordered = sorted(
+            steps,
+            key=lambda s: (s.step_index, s.started_at, s.id),
+        )
+        for step in reversed(ordered):
+            if step.state_snapshot is None:
+                continue
+            decoded = cls.decode_step_snapshot(step.state_snapshot)
+            if decoded is None:
+                continue
+            if required_key is None or decoded.get(required_key):
+                return decoded
+        return None
+
+    async def get_latest_step_snapshot(
+        self,
+        task_id: str,
+        *,
+        required_key: Optional[str] = "knowledge_snapshot_id",
+    ) -> Optional[Dict[str, Any]]:
+        """Query task_steps for task_id in descending order and return latest matching snapshot dict."""
+        stmt = (
+            select(StepModel)
+            .where(StepModel.task_id == task_id)
+            .order_by(
+                desc(StepModel.step_index),
+                desc(StepModel.started_at),
+                desc(StepModel.id),
+            )
+        )
+        steps = list((await self.session.execute(stmt)).scalars().all())
+        return self.extract_latest_step_snapshot(steps, required_key=required_key)
 
     async def create_approval_request(
         self,
