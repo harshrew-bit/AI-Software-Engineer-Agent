@@ -1458,6 +1458,55 @@ class SQLiteKnowledgeStore:
             return None
         return _summary_from_row(row)
 
+    async def get_repository_entity(
+        self,
+        snapshot_id: str,
+        *,
+        conn: Optional[AsyncConnection] = None,
+    ) -> Optional[RepositoryEntity]:
+        """Return the persisted RepositoryEntity for snapshot_id via uq_knowledge_nodes_type_ordinal."""
+        kn = knowledge_nodes_table
+        stmt = select(kn).where(
+            kn.c.snapshot_id == snapshot_id,
+            kn.c.entity_type == "Repository",
+        )
+        async with self._read_conn(conn) as read_conn:
+            rows = (await read_conn.execute(stmt)).mappings().all()
+        if not rows:
+            return None
+        if len(rows) > 1:
+            raise SnapshotPersistenceError(
+                f"Multiple Repository nodes found in snapshot '{snapshot_id}'"
+            )
+        row = rows[0]
+        entity = _deserialize_node_row(
+            snapshot_id=snapshot_id,
+            entity_type=row["entity_type"],
+            entity_id=row["entity_id"],
+            file_path=row["file_path"],
+            qualified_name=row["qualified_name"],
+            payload_json=row["payload_json"],
+            expected_types=("Repository",),
+        )
+        assert isinstance(entity, RepositoryEntity)
+        return entity
+
+    async def count_discovered_files(
+        self,
+        snapshot_id: str,
+        *,
+        conn: Optional[AsyncConnection] = None,
+    ) -> int:
+        """Return the persisted discovered_files row count for snapshot_id via pk_discovered_files."""
+        stmt = (
+            select(func.count())
+            .select_from(discovered_files_table)
+            .where(discovered_files_table.c.snapshot_id == snapshot_id)
+        )
+        async with self._read_conn(conn) as read_conn:
+            count = (await read_conn.execute(stmt)).scalar_one()
+        return int(count)
+
     async def get_module_by_path(
         self,
         snapshot_id: str,
