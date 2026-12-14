@@ -770,3 +770,71 @@ async def test_service_boundary_rejects_disallowed_host_ssrf_and_invalid_refs(tm
         assert ws_calls == []
         assert wf_calls == []
         assert list(ws_root.iterdir()) == []
+
+
+@pytest.mark.asyncio
+async def test_approve_error_mapping_and_request_schema_bounds(monkeypatch):
+    """API maps ValueError/SandboxUnavailableError safely and enforces schema extra/max_length bounds."""
+    from unittest.mock import AsyncMock
+    from httpx import ASGITransport, AsyncClient
+    from app.api.routes import task_service
+    from app.main import app
+    from app.sandbox.factory import SandboxUnavailableError
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        # 1. Oversized CreateTaskRequest.user_instruction -> 422
+        oversized_task_resp = await client.post(
+            "/api/v1/tasks",
+            json={
+                "repository_url": "https://github.com/org/repo.git",
+                "user_instruction": "x" * 10_001,
+            },
+            headers=_auth_headers(),
+        )
+        assert oversized_task_resp.status_code == 422
+
+        # 2. ApprovalDecisionRequest extra field -> 422
+        extra_field_resp = await client.post(
+            "/api/v1/tasks/task-1/approve?approval_id=appr-1",
+            json={"approved": True, "unexpected": "field"},
+            headers=_auth_headers(),
+        )
+        assert extra_field_resp.status_code == 422
+
+        # 3. ApprovalDecisionRequest oversized feedback -> 422
+        oversized_fb_resp = await client.post(
+            "/api/v1/tasks/task-1/approve?approval_id=appr-1",
+            json={"approved": False, "feedback": "f" * 4_001},
+            headers=_auth_headers(),
+        )
+        assert oversized_fb_resp.status_code == 422
+
+        # 4. ValueError -> 409 Conflict without leaking internal message
+        monkeypatch.setattr(
+            task_service,
+            "resolve_approval",
+            AsyncMock(side_effect=ValueError("internal conflict: /secret/path")),
+        )
+        conflict_resp = await client.post(
+            "/api/v1/tasks/task-1/approve?approval_id=appr-1",
+            json={"approved": True},
+            headers=_auth_headers(),
+        )
+        assert conflict_resp.status_code == 409
+        assert "/secret/path" not in conflict_resp.json()["detail"]
+
+        # 5. SandboxUnavailableError -> 503 with Retry-After and no internal leakage
+        monkeypatch.setattr(
+            task_service,
+            "resolve_approval",
+            AsyncMock(side_effect=SandboxUnavailableError("docker socket /var/run/docker.sock failed")),
+        )
+        sb_resp = await client.post(
+            "/api/v1/tasks/task-1/approve?approval_id=appr-1",
+            json={"approved": True},
+            headers=_auth_headers(),
+        )
+        assert sb_resp.status_code == 503
+        assert sb_resp.headers.get("retry-after") == "5"
+        assert "/var/run/docker.sock" not in sb_resp.json()["detail"]

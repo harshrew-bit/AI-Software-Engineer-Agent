@@ -40,6 +40,7 @@ class CreateTaskRequest(BaseModel):
         ...,
         description="Natural language instruction for the agent",
         min_length=5,
+        max_length=10_000,
         examples=["Add JWT authentication endpoints and write unit tests."],
     )
     base_branch: str = Field(default="main", description="Target base branch")
@@ -127,9 +128,13 @@ class TaskDetailResponse(TaskResponse):
 
 class ApprovalDecisionRequest(BaseModel):
     """Payload to approve or reject a paused action."""
+
+    model_config = ConfigDict(extra="forbid")
+
     approved: bool
     feedback: Optional[str] = Field(
         default=None,
+        max_length=4_000,
         description="Feedback or corrective guidance if rejecting or adjusting",
     )
 

@@ -63,3 +63,6 @@ agent_workspaces/
 # Temporary review artifacts
 /m2f4-task4c-review.zip
 /service-diff.txt
+
+# Local runtime data and knowledge graph artifacts
+/data/

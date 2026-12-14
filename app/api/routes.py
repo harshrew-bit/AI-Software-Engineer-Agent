@@ -21,6 +21,7 @@ from app.repository.git_manager import (
     validate_git_ref_name,
     validate_repository_target,
 )
+from app.sandbox.factory import SandboxUnavailableError
 from app.services.task_service import ServiceShuttingDownError, TaskManagerService
 
 api_router = APIRouter(prefix="/api/v1")
@@ -236,6 +237,17 @@ async def approve_task_action(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Service is shutting down. Please try again later.",
             headers={"Retry-After": "5"},
+        ) from exc
+    except SandboxUnavailableError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Execution sandbox is currently unavailable. Please try again later.",
+            headers={"Retry-After": "5"},
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Approval request cannot be resolved due to an invalid or conflicting state.",
         ) from exc
     if not resolved:
         raise HTTPException(
