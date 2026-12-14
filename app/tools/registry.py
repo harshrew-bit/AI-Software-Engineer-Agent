@@ -1,15 +1,22 @@
 """Tool Registry and Dispatcher with Safety Interception and Database Auditing."""
 
 import logging
-from typing import Any, Dict, List, Optional
+import uuid
+from typing import Any, Dict, Iterable, List, Optional, Set
 from pydantic import BaseModel
 
 from app.llm.base import ToolDefinition
-from app.models.enums import ApprovalStatus
+from app.models.enums import ApprovalStatus, ToolCategory
 from app.tools.base import BaseTool, ToolExecutionContext, ToolResult
 from app.tools.edit_tools import CreateFileTool, DeleteFileTool, ModifyFileTool
 from app.tools.execution_tools import RunCommandTool, RunTestsTool
 from app.tools.git_tools import GitCommitTool, GitDiffTool, GitStatusTool
+from app.tools.knowledge_tools import (
+    FindRelatedTestsTool,
+    FindSymbolsTool,
+    GetRepoArchitectureTool,
+    InspectModuleKnowledgeTool,
+)
 from app.tools.repo_tools import (
     InspectDirectoryTool,
     ListFilesTool,
@@ -18,6 +25,33 @@ from app.tools.repo_tools import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+_DEFAULT_EXCLUDED_CATEGORIES: frozenset[ToolCategory] = frozenset(
+    {ToolCategory.KNOWLEDGE}
+)
+
+
+def _normalize_category_filter(
+    categories: Optional[Iterable[ToolCategory]],
+    *,
+    param_name: str,
+) -> Optional[Set[ToolCategory]]:
+    """Validate optional category collections used for tool discovery filtering."""
+    if categories is None:
+        return None
+    if isinstance(categories, (str, bytes)):
+        raise TypeError(
+            f"{param_name} must be an iterable of ToolCategory, not str/bytes"
+        )
+    normalized: Set[ToolCategory] = set()
+    for item in categories:
+        if not isinstance(item, ToolCategory):
+            raise ValueError(
+                f"Invalid entry in {param_name}: expected ToolCategory, got {item!r}"
+            )
+        normalized.add(item)
+    return normalized
 
 
 class ToolRegistry:
@@ -34,13 +68,61 @@ class ToolRegistry:
         """Retrieve tool by name."""
         return self._tools.get(name)
 
-    def list_tools(self) -> List[BaseTool]:
-        """List all registered tools."""
-        return list(self._tools.values())
+    def _filter_tools(
+        self,
+        *,
+        include_categories: Optional[Iterable[ToolCategory]] = None,
+        exclude_categories: Optional[Iterable[ToolCategory]] = None,
+    ) -> List[BaseTool]:
+        """Filter registered tools for discovery (excluding KNOWLEDGE by default)."""
+        inc = _normalize_category_filter(
+            include_categories, param_name="include_categories"
+        )
+        exc = _normalize_category_filter(
+            exclude_categories, param_name="exclude_categories"
+        )
+        if inc is None:
+            excluded = (
+                _DEFAULT_EXCLUDED_CATEGORIES
+                if exc is None
+                else (_DEFAULT_EXCLUDED_CATEGORIES | exc)
+            )
+            return [
+                tool for tool in self._tools.values() if tool.category not in excluded
+            ]
+        excluded = set() if exc is None else exc
+        return [
+            tool
+            for tool in self._tools.values()
+            if tool.category in inc and tool.category not in excluded
+        ]
 
-    def get_tool_definitions(self) -> List[ToolDefinition]:
-        """Export all registered tools as provider-agnostic ToolDefinitions for LLM function calling."""
-        return [tool.to_tool_definition() for tool in self._tools.values()]
+    def list_tools(
+        self,
+        *,
+        include_categories: Optional[Iterable[ToolCategory]] = None,
+        exclude_categories: Optional[Iterable[ToolCategory]] = None,
+    ) -> List[BaseTool]:
+        """List registered tools matching category filters (KNOWLEDGE excluded by default)."""
+        return self._filter_tools(
+            include_categories=include_categories,
+            exclude_categories=exclude_categories,
+        )
+
+    def get_tool_definitions(
+        self,
+        *,
+        include_categories: Optional[Iterable[ToolCategory]] = None,
+        exclude_categories: Optional[Iterable[ToolCategory]] = None,
+    ) -> List[ToolDefinition]:
+        """Export filtered registered tools as ToolDefinitions (KNOWLEDGE excluded by default)."""
+        return [
+            tool.to_tool_definition()
+            for tool in self._filter_tools(
+                include_categories=include_categories,
+                exclude_categories=exclude_categories,
+            )
+        ]
 
     async def dispatch(
         self,
@@ -48,6 +130,8 @@ class ToolRegistry:
         arguments: Dict[str, Any] | BaseModel,
         context: ToolExecutionContext,
         bypass_approval: bool = False,
+        *,
+        approved_approval_id: Optional[str] = None,
     ) -> ToolResult:
         """Execute a tool with parameter validation, security checks, and database audit logging."""
         tool = self.get_tool(tool_name)
@@ -62,18 +146,37 @@ class ToolRegistry:
         logger.info(f"Dispatching tool '{tool_name}' for task '{context.task_id}'")
         raw_args = arguments if isinstance(arguments, dict) else arguments.model_dump()
 
-        # Check if the tool is dangerous and requires approval
-        if not bypass_approval and tool.is_dangerous and context.settings.require_human_approval_for_destructive_actions:
+        # Validate arguments early so conditional danger checks and canonical payload hashing match.
+        validated_args: Optional[BaseModel] = None
+        try:
+            validated_args = (
+                arguments
+                if isinstance(arguments, BaseModel)
+                else tool.args_schema.model_validate(arguments)
+            )
+        except Exception:
+            validated_args = None
+
+        # Check if the tool invocation is dangerous and requires approval.
+        # Note: bypass_approval=True alone never authorizes execution without approved_approval_id.
+        if (
+            validated_args is not None
+            and not approved_approval_id
+            and tool.requires_approval(validated_args, context)
+            and context.settings.require_human_approval_for_destructive_actions
+        ):
+            approval_id = f"appr_{context.task_id}_{tool_name}_{uuid.uuid4().hex[:8]}"
+            canonical_payload = validated_args.model_dump()
             logger.warning(
-                f"Action '{tool_name}' marked as dangerous. Creating approval request for task '{context.task_id}'."
+                f"Action '{tool_name}' requires approval. Creating approval request '{approval_id}' for task '{context.task_id}'."
             )
             if context.repository:
                 await context.repository.create_approval_request(
-                    approval_id=f"appr_{context.task_id}_{tool_name}",
+                    approval_id=approval_id,
                     task_id=context.task_id,
                     action_type="tool_execution",
                     tool_name=tool_name,
-                    action_payload=raw_args,
+                    action_payload=canonical_payload,
                 )
             return ToolResult(
                 tool_name=tool_name,
@@ -81,12 +184,15 @@ class ToolRegistry:
                 requires_approval=True,
                 approval_status=ApprovalStatus.PENDING,
                 error=f"Action '{tool_name}' requires human approval before execution.",
+                metadata={"approval_id": approval_id},
             )
 
-        # Run tool
-        result = await tool.execute(arguments, context)
-        if bypass_approval:
-            result.approval_status = ApprovalStatus.APPROVED
+        # Run tool (BaseTool.execute independently enforces and atomically consumes approved_approval_id)
+        result = await tool.execute(
+            arguments,
+            context,
+            approved_approval_id=approved_approval_id,
+        )
 
         # Audit log in database
         if context.repository:
@@ -144,5 +250,11 @@ def create_default_tool_registry() -> ToolRegistry:
     registry.register(CreatePullRequestTool())
     registry.register(GetPullRequestTool())
     registry.register(AddPullRequestCommentTool())
+
+    # Knowledge Tools (opt-in via include_categories in discovery)
+    registry.register(GetRepoArchitectureTool())
+    registry.register(InspectModuleKnowledgeTool())
+    registry.register(FindSymbolsTool())
+    registry.register(FindRelatedTestsTool())
 
     return registry

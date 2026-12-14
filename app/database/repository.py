@@ -1,6 +1,8 @@
 """Database repository pattern for tasks, steps, tool calls, and approvals."""
 
 import asyncio
+import hashlib
+import hmac
 import json
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
@@ -9,6 +11,7 @@ from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.database.session import LEGACY_TASK_OWNER_ID
 from app.models.db_models import (
     ApprovalRequestModel,
     StepModel,
@@ -22,6 +25,12 @@ from app.models.state import AgentPlan, ToolExecutionRecord
 def utc_now() -> datetime:
     """Return timezone-aware current UTC datetime."""
     return datetime.now(timezone.utc)
+
+
+def canonical_payload_hash(payload: Dict[str, Any]) -> str:
+    """Compute a deterministic SHA-256 hex digest of a canonical JSON tool payload."""
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 def _encode_step_snapshot(state_snapshot: Optional[Dict[str, Any]]) -> Optional[str]:
@@ -48,6 +57,20 @@ def _is_retryable_step_allocation_error(exc: Exception) -> bool:
     return False
 
 
+def validate_owner_id(owner_id: object, *, allow_legacy: bool = False) -> str:
+    """Validate and normalize a task owner identifier."""
+    if not isinstance(owner_id, str):
+        raise ValueError("owner_id must be a non-empty string")
+    cleaned = owner_id.strip()
+    if not cleaned:
+        raise ValueError("owner_id must be a non-empty string")
+    if len(cleaned) > 128:
+        raise ValueError("owner_id must be at most 128 characters")
+    if not allow_legacy and cleaned == LEGACY_TASK_OWNER_ID:
+        raise ValueError(f"owner_id cannot be reserved value '{LEGACY_TASK_OWNER_ID}'")
+    return cleaned
+
+
 class TaskRepository:
     """Async repository for managing Task entities."""
 
@@ -60,13 +83,16 @@ class TaskRepository:
         repository_url: str,
         user_instruction: str,
         workspace_path: str,
+        owner_id: str,
         base_branch: str = "main",
         working_branch: str = "agent-fix",
         max_retries: int = 5,
     ) -> TaskModel:
         """Insert a new task into the database."""
+        validated_owner_id = validate_owner_id(owner_id, allow_legacy=False)
         task = TaskModel(
             id=task_id,
+            owner_id=validated_owner_id,
             repository_url=repository_url,
             user_instruction=user_instruction,
             workspace_path=workspace_path,
@@ -101,14 +127,55 @@ class TaskRepository:
         result = await self.session.execute(stmt)
         return result.scalar_one_or_none()
 
-    async def list_tasks(self, limit: int = 50, offset: int = 0) -> List[TaskModel]:
-        """List tasks ordered by creation date descending."""
-        stmt = (
-            select(TaskModel)
-            .order_by(desc(TaskModel.created_at))
-            .limit(limit)
-            .offset(offset)
+    async def get_task_for_owner(
+        self,
+        task_id: str,
+        owner_id: str,
+        include_relations: bool = False,
+        *,
+        populate_existing: bool = False,
+        is_admin: bool = False,
+    ) -> Optional[TaskModel]:
+        """Fetch a task by ID enforced against the caller's owner_id (unless admin)."""
+        validated_owner_id = validate_owner_id(owner_id, allow_legacy=False)
+        if is_admin:
+            return await self.get_task(
+                task_id,
+                include_relations=include_relations,
+                populate_existing=populate_existing,
+            )
+        stmt = select(TaskModel).where(
+            TaskModel.id == task_id,
+            TaskModel.owner_id == validated_owner_id,
         )
+        if populate_existing:
+            stmt = stmt.execution_options(populate_existing=True)
+        if include_relations:
+            stmt = stmt.options(
+                selectinload(TaskModel.steps),
+                selectinload(TaskModel.tool_calls),
+                selectinload(TaskModel.approval_requests),
+            )
+        result = await self.session.execute(stmt)
+        return result.scalar_one_or_none()
+
+    async def list_tasks(
+        self,
+        limit: int = 50,
+        offset: int = 0,
+        *,
+        owner_id: Optional[str] = None,
+        is_admin: bool = False,
+    ) -> List[TaskModel]:
+        """List tasks ordered by creation date descending, scoped to owner_id unless admin."""
+        stmt = select(TaskModel)
+        if not is_admin:
+            validated_owner_id = validate_owner_id(owner_id, allow_legacy=False)
+            stmt = stmt.where(TaskModel.owner_id == validated_owner_id)
+        elif owner_id is not None:
+            validated_owner_id = validate_owner_id(owner_id, allow_legacy=False)
+            stmt = stmt.where(TaskModel.owner_id == validated_owner_id)
+        stmt = stmt.order_by(desc(TaskModel.created_at)).limit(limit).offset(offset)
         result = await self.session.execute(stmt)
         return list(result.scalars().all())
 
@@ -478,19 +545,61 @@ class TaskRepository:
         tool_name: str,
         action_payload: Dict[str, Any],
     ) -> ApprovalRequestModel:
-        """Create a pending human approval request."""
+        """Create a pending human approval request with an immutable canonical payload hash."""
+        payload_hash = canonical_payload_hash(action_payload)
         approval = ApprovalRequestModel(
             id=approval_id,
             task_id=task_id,
             action_type=action_type,
             tool_name=tool_name,
-            action_payload=json.dumps(action_payload),
+            action_payload=json.dumps(action_payload, sort_keys=True, separators=(",", ":"), default=str),
+            payload_hash=payload_hash,
             status=ApprovalStatus.PENDING.value,
         )
         self.session.add(approval)
         await self.session.commit()
         await self.session.refresh(approval)
         return approval
+
+    async def consume_approved_request(
+        self,
+        *,
+        approval_id: str,
+        task_id: str,
+        tool_name: str,
+        payload_hash: str,
+    ) -> bool:
+        """Atomically verify and consume a single-use APPROVED request bound to task, tool, and payload hash."""
+        stmt = select(ApprovalRequestModel).where(
+            ApprovalRequestModel.id == approval_id,
+            ApprovalRequestModel.task_id == task_id,
+            ApprovalRequestModel.tool_name == tool_name,
+        )
+        row = (await self.session.execute(stmt)).scalar_one_or_none()
+        if row is None or row.status != ApprovalStatus.APPROVED.value:
+            return False
+
+        expected_hash = row.payload_hash
+        if not expected_hash:
+            return False
+
+        if not hmac.compare_digest(expected_hash, payload_hash):
+            return False
+
+        upd = (
+            update(ApprovalRequestModel)
+            .where(
+                ApprovalRequestModel.id == approval_id,
+                ApprovalRequestModel.task_id == task_id,
+                ApprovalRequestModel.tool_name == tool_name,
+                ApprovalRequestModel.status == ApprovalStatus.APPROVED.value,
+                ApprovalRequestModel.payload_hash == expected_hash,
+            )
+            .values(status=ApprovalStatus.CONSUMED.value)
+        )
+        res = await self.session.execute(upd)
+        await self.session.commit()
+        return res.rowcount == 1
 
     async def resolve_approval_request(
         self,

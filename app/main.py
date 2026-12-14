@@ -6,6 +6,7 @@ from typing import Optional
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from app.api.auth import CredentialRateLimiter, auth_router
 from app.api.routes import api_router, task_service
 from app.api.sse import sse_router
 from app.config import Settings, get_settings
@@ -27,6 +28,13 @@ async def lifespan(app: FastAPI):
     import asyncio
 
     svc = getattr(app.state, "task_service", None) or task_service
+    app_settings = getattr(app.state, "settings", None)
+    if app_settings is not None and not getattr(app_settings, "auth_enabled", True):
+        logger.warning(
+            "SECURITY WARNING: API authentication is disabled (auth_enabled=False, app_env=%s). "
+            "All requests will authenticate as non-admin 'dev-local'.",
+            getattr(app_settings, "app_env", "unknown"),
+        )
     current_loop = asyncio.get_running_loop()
     runtime_bound = False
     startup_completed = False
@@ -85,7 +93,9 @@ async def lifespan(app: FastAPI):
     finally:
         if startup_completed:
             logger.info("Shutting down AI Software Engineer Agent application.")
-            await svc.shutdown_knowledge_runtime()
+            # Preserve active-knowledge-op draining without forcibly cancelling non-LLM/non-knowledge
+            # workflows; deployment shutdown grace periods must account for in-flight tasks.
+            await svc.shutdown(drain_workflows=False)
 
 
 def create_app(
@@ -121,17 +131,19 @@ def create_app(
     )
     app.state.task_service = app_task_service
     app.state.settings = resolved_settings
+    app.state.auth_rate_limiter = CredentialRateLimiter()
 
     # CORS Middleware
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["*"],
-        allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
+        allow_origins=resolved_settings.cors_allowed_origins,
+        allow_credentials=resolved_settings.cors_allow_credentials,
+        allow_methods=["GET", "POST", "OPTIONS"],
+        allow_headers=["Authorization", "Content-Type", "Accept"],
     )
 
     # Mount Routes
+    app.include_router(auth_router)
     app.include_router(api_router)
     app.include_router(sse_router, prefix="/api/v1")
 

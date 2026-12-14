@@ -8,6 +8,25 @@ from app.models.enums import ToolCategory
 from app.tools.base import BaseTool, ToolExecutionContext, ToolResult
 
 
+def _resolve_task_github_repo_url(
+    requested_url: Optional[str],
+    context: ToolExecutionContext,
+) -> str:
+    """Scope GitHub operations strictly to the task's origin repository."""
+    remotes = context.git_manager.repo.remotes
+    if not hasattr(remotes, "origin"):
+        raise ValueError("Task repository has no 'origin' remote configured.")
+    origin_url = remotes.origin.url
+    if requested_url:
+        origin_name = GitHubManager.extract_repo_full_name(origin_url).lower()
+        req_name = GitHubManager.extract_repo_full_name(requested_url).lower()
+        if origin_name != req_name:
+            raise ValueError(
+                f"Repository '{requested_url}' does not match task origin repository."
+            )
+    return origin_url
+
+
 # --- Create Pull Request Tool ---
 class CreatePullRequestInput(BaseModel):
     title: str = Field(..., description="Pull Request title")
@@ -70,11 +89,7 @@ class GetPullRequestTool(BaseTool):
     async def _run(self, args: GetPullRequestInput, context: ToolExecutionContext) -> ToolResult:
         try:
             gh = GitHubManager(token=context.settings.github_token)
-            repo_url = args.repository_url or (
-                context.git_manager.repo.remotes.origin.url
-                if hasattr(context.git_manager.repo.remotes, "origin")
-                else "https://github.com/example/repo"
-            )
+            repo_url = _resolve_task_github_repo_url(args.repository_url, context)
 
             pr_info = await gh.get_pull_request(
                 repository_url=repo_url,
@@ -107,19 +122,15 @@ class AddPullRequestCommentInput(BaseModel):
 
 class AddPullRequestCommentTool(BaseTool):
     name = "add_pull_request_comment"
-    description = "Add a comment to a GitHub Pull Request or Issue."
+    description = "Add a comment to a GitHub Pull Request or Issue. This is a protected action."
     category = ToolCategory.GITHUB
     args_schema = AddPullRequestCommentInput
-    is_dangerous = False
+    is_dangerous = True
 
     async def _run(self, args: AddPullRequestCommentInput, context: ToolExecutionContext) -> ToolResult:
         try:
             gh = GitHubManager(token=context.settings.github_token)
-            repo_url = args.repository_url or (
-                context.git_manager.repo.remotes.origin.url
-                if hasattr(context.git_manager.repo.remotes, "origin")
-                else "https://github.com/example/repo"
-            )
+            repo_url = _resolve_task_github_repo_url(args.repository_url, context)
 
             comment_info = await gh.add_pull_request_comment(
                 repository_url=repo_url,

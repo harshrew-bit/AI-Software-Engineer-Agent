@@ -349,3 +349,247 @@ def test_ensure_directories_allows_non_sqlite_knowledge_url(tmp_path):
     )
     settings.ensure_directories()
     assert okf_dir.is_dir()
+
+
+def test_sandbox_fallback_defaults_and_non_dev_rejection(tmp_path):
+    """Verify local sandbox fallback defaults to False and cannot be enabled outside development."""
+    default_settings = Settings(
+        workspaces_root=tmp_path / "workspaces",
+        database_url=f"sqlite+aiosqlite:///{tmp_path}/test.db",
+    )
+    assert default_settings.require_docker_sandbox is True
+    assert default_settings.allow_local_sandbox_fallback is False
+
+    with pytest.raises(ValidationError, match="allow_local_sandbox_fallback"):
+        Settings(
+            app_env="production",
+            allow_local_sandbox_fallback=True,
+            workspaces_root=tmp_path / "workspaces",
+            database_url=f"sqlite+aiosqlite:///{tmp_path}/test.db",
+        )
+
+    with pytest.raises(ValidationError, match="Conflicting sandbox configuration"):
+        Settings(
+            app_env="development",
+            require_docker_sandbox=False,
+            allow_local_sandbox_fallback=False,
+            workspaces_root=tmp_path / "workspaces",
+            database_url=f"sqlite+aiosqlite:///{tmp_path}/test.db",
+        )
+
+
+def _prod_base_kwargs(tmp_path: Path) -> dict:
+    from pydantic import SecretStr
+    from app.config.settings import ProvisionedCredential
+
+    return {
+        "app_env": "production",
+        "debug": False,
+        "auth_secret_key": SecretStr("x" * 32),
+        "api_credentials": [
+            ProvisionedCredential(
+                principal_id="svc-user",
+                secret_hash="pbkdf2_sha256$100000$AAAAAAAAAAAAAAAAAAAAAA==$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            )
+        ],
+        "cors_allowed_origins": ["https://app.example.com"],
+        "workspaces_root": tmp_path / "workspaces",
+        "database_url": f"sqlite+aiosqlite:///{tmp_path}/test.db",
+    }
+
+
+def test_git_repository_security_defaults(tmp_path):
+    """Verify C3 repository security settings default to fail-closed values."""
+    settings = Settings(
+        workspaces_root=tmp_path / "workspaces",
+        database_url=f"sqlite+aiosqlite:///{tmp_path}/test.db",
+    )
+    assert settings.allow_local_git_repositories is False
+    assert settings.allowed_local_git_roots == []
+    assert settings.allowed_git_hosts == ["github.com"]
+    assert settings.allow_arbitrary_git_hosts is False
+    assert settings.allow_http_git_urls is False
+    assert settings.git_follow_redirects is False
+    assert settings.git_egress_proxy_url is None
+
+
+def test_git_repository_production_restrictions(tmp_path):
+    """Verify production forbids local repos, HTTP git URLs, and arbitrary hosts without proxy."""
+    base = _prod_base_kwargs(tmp_path)
+    prod_ok = Settings(**base)
+    assert prod_ok.app_env == "production"
+
+    local_root = tmp_path / "local_repos"
+    local_root.mkdir()
+    with pytest.raises(ValidationError, match="allow_local_git_repositories"):
+        Settings(
+            **base,
+            allow_local_git_repositories=True,
+            allowed_local_git_roots=[local_root],
+        )
+
+    with pytest.raises(ValidationError, match="allow_http_git_urls"):
+        Settings(**base, allow_http_git_urls=True)
+
+    with pytest.raises(ValidationError, match="git_egress_proxy_url"):
+        Settings(**base, allow_arbitrary_git_hosts=True)
+
+    prod_with_proxy = Settings(
+        **base,
+        allow_arbitrary_git_hosts=True,
+        git_egress_proxy_url="https://egress-proxy.internal:8443",
+    )
+    assert prod_with_proxy.allow_arbitrary_git_hosts is True
+    assert prod_with_proxy.git_egress_proxy_url == "https://egress-proxy.internal:8443"
+
+
+def test_allowed_local_git_roots_validation(tmp_path):
+    """Verify local repo access requires non-empty, narrow, valid directory roots."""
+    import tempfile
+
+    with pytest.raises(ValidationError, match="allowed_local_git_roots must be non-empty"):
+        Settings(
+            app_env="testing",
+            allow_local_git_repositories=True,
+            allowed_local_git_roots=[],
+            workspaces_root=tmp_path / "workspaces",
+            database_url=f"sqlite+aiosqlite:///{tmp_path}/test.db",
+        )
+
+    file_root = tmp_path / "not_a_dir.txt"
+    file_root.write_text("x", encoding="utf-8")
+
+    for bad_root in (
+        Path("/"),
+        Path.home(),
+        Path(tempfile.gettempdir()),
+        Path("/tmp"),
+        Path("/etc"),
+        Path("/usr"),
+        Path("/opt"),
+        Path("/private/var"),
+        tmp_path / "workspaces",
+        tmp_path / "workspaces" / "nested",
+        file_root,
+        "",
+        "   ",
+        ".",
+        "bad\x00root",
+    ):
+        with pytest.raises(ValidationError):
+            Settings(
+                app_env="testing",
+                allow_local_git_repositories=True,
+                allowed_local_git_roots=[bad_root],
+                workspaces_root=tmp_path / "workspaces",
+                database_url=f"sqlite+aiosqlite:///{tmp_path}/test.db",
+            )
+
+    # Symlink to a broad root or to workspaces_root is rejected
+    ws_dir = tmp_path / "workspaces"
+    ws_dir.mkdir(exist_ok=True)
+    ws_symlink = tmp_path / "ws_alias"
+    ws_symlink.symlink_to(ws_dir)
+    etc_symlink = tmp_path / "etc_alias"
+    etc_symlink.symlink_to(Path("/etc"))
+    for symlink_root in (ws_symlink, etc_symlink):
+        with pytest.raises(ValidationError):
+            Settings(
+                app_env="testing",
+                allow_local_git_repositories=True,
+                allowed_local_git_roots=[symlink_root],
+                workspaces_root=ws_dir,
+                database_url=f"sqlite+aiosqlite:///{tmp_path}/test.db",
+            )
+
+    scoped_root = tmp_path / "allowed_repos"
+    scoped_root.mkdir()
+    ok = Settings(
+        app_env="testing",
+        allow_local_git_repositories=True,
+        allowed_local_git_roots=[scoped_root],
+        workspaces_root=tmp_path / "workspaces",
+        database_url=f"sqlite+aiosqlite:///{tmp_path}/test.db",
+    )
+    assert ok.allowed_local_git_roots == [scoped_root.resolve()]
+
+
+def test_allowed_git_hosts_normalization_and_rejection(tmp_path):
+    """Verify allowed_git_hosts normalizes valid hosts and rejects wildcards/malformed entries."""
+    ok = Settings(
+        allowed_git_hosts=[" GitHub.COM. ", "git.corp.example", "github.com"],
+        workspaces_root=tmp_path / "workspaces",
+        database_url=f"sqlite+aiosqlite:///{tmp_path}/test.db",
+    )
+    assert ok.allowed_git_hosts == ["github.com", "git.corp.example"]
+
+    for bad_host in (
+        "*",
+        "*.github.com",
+        "",
+        "   ",
+        "localhost",
+        "intranet",
+        "127.0.0.1",
+        "169.254.169.254",
+        "::1",
+        "[::1]",
+        "2001:db8::1",
+        "https://github.com",
+        "github.com/org",
+        "github.com:443",
+        "user@github.com",
+        "-bad.example.com",
+        "bad..example.com",
+    ):
+        with pytest.raises(ValidationError):
+            Settings(
+                allowed_git_hosts=[bad_host],
+                workspaces_root=tmp_path / "workspaces",
+                database_url=f"sqlite+aiosqlite:///{tmp_path}/test.db",
+            )
+
+
+def test_git_egress_proxy_url_validation(tmp_path):
+    """Verify git_egress_proxy_url accepts clean HTTP/HTTPS proxies and rejects unsafe URLs."""
+    for good_proxy in ("http://proxy.internal:8080", "https://proxy.internal:8443/"):
+        s = Settings(
+            git_egress_proxy_url=good_proxy,
+            workspaces_root=tmp_path / "workspaces",
+            database_url=f"sqlite+aiosqlite:///{tmp_path}/test.db",
+        )
+        assert s.git_egress_proxy_url == good_proxy
+
+    for bad_proxy in (
+        "",
+        "   ",
+        "socks5://proxy.internal:1080",
+        "http://user:pass@proxy.internal:8080",
+        "http://proxy.internal:8080?foo=bar",
+        "http://proxy.internal:8080#frag",
+        "http://proxy.internal:8080/subpath",
+        "http://:8080",
+        "http://proxy.internal:99999",
+    ):
+        with pytest.raises(ValidationError):
+            Settings(
+                git_egress_proxy_url=bad_proxy,
+                workspaces_root=tmp_path / "workspaces",
+                database_url=f"sqlite+aiosqlite:///{tmp_path}/test.db",
+            )
+
+
+@pytest.mark.parametrize("env_name", ["development", "testing", "production"])
+def test_git_follow_redirects_rejected_in_all_environments(tmp_path, env_name):
+    """Verify git_follow_redirects=True is rejected across development, testing, and production."""
+    kwargs = (
+        _prod_base_kwargs(tmp_path)
+        if env_name == "production"
+        else {
+            "app_env": env_name,
+            "workspaces_root": tmp_path / "workspaces",
+            "database_url": f"sqlite+aiosqlite:///{tmp_path}/test.db",
+        }
+    )
+    with pytest.raises(ValidationError, match="git_follow_redirects"):
+        Settings(**kwargs, git_follow_redirects=True)

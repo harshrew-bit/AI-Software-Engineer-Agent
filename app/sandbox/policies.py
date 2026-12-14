@@ -20,6 +20,11 @@ SENSITIVE_ENV_PREFIXES: List[str] = [
     "KEY_",
     "PASSWORD_",
     "TOKEN_",
+    "LD_",
+    "DYLD_",
+    "GIT_",
+    "SSH_",
+    "BASH_FUNC_",
 ]
 
 SENSITIVE_EXACT_KEYS: Set[str] = {
@@ -31,6 +36,28 @@ SENSITIVE_EXACT_KEYS: Set[str] = {
     "AUTH_TOKEN",
     "ACCESS_KEY",
     "SECRET_KEY",
+    "PYTHONPATH",
+    "PYTHONSTARTUP",
+    "PYTHONHOME",
+    "PYTHONUSERBASE",
+    "PYTHONEXECUTABLE",
+    "BASH_ENV",
+    "ENV",
+    "CDPATH",
+    "GLOBIGNORE",
+    "IFS",
+    "ZDOTDIR",
+    "NODE_OPTIONS",
+    "PERL5OPT",
+    "PERL5LIB",
+    "RUBYOPT",
+    "RUBYLIB",
+    "JAVA_TOOL_OPTIONS",
+    "_JAVA_OPTIONS",
+    "GCONV_PATH",
+    "HOSTALIASES",
+    "LOCALDOMAIN",
+    "RES_OPTIONS",
 }
 
 # Maximum bytes to capture from command output (50 KB)
@@ -77,7 +104,7 @@ def sanitize_environment(
             key_upper = k.upper()
             if any(key_upper.startswith(prefix) for prefix in SENSITIVE_ENV_PREFIXES):
                 continue
-            if key_upper in SENSITIVE_EXACT_KEYS and key_upper != "PATH":
+            if key_upper in SENSITIVE_EXACT_KEYS:
                 continue
             safe_env[k] = v
 

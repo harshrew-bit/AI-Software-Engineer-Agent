@@ -1946,11 +1946,16 @@ class SQLiteKnowledgeStore:
         snapshot_id: str,
         file_path: str,
         *,
+        min_confidence: Literal["all", "high", "medium"] = "all",
         limit: int = 200,
         conn: Optional[AsyncConnection] = None,
     ) -> List[RelatedTestMatch]:
         """Return TESTS matches targeting either the module at file_path or symbols inside it."""
         _validate_pagination(limit)
+        if min_confidence not in ("all", "high", "medium"):
+            raise ValueError(
+                f"min_confidence must be one of 'all', 'high', 'medium'; got {min_confidence!r}"
+            )
         kn = knowledge_nodes_table
         e = knowledge_edges_table.alias("e")
         src = knowledge_nodes_table.alias("src")
@@ -2019,9 +2024,18 @@ class SQLiteKnowledgeStore:
                 )
             )
             .where(e.c.relation_type == "TESTS")
-            .order_by(e.c.edge_id.asc())
-            .limit(limit)
         )
+        if min_confidence == "high":
+            stmt = stmt.where(
+                func.json_extract(e.c.payload_json, "$.provenance.confidence") == "high"
+            )
+        elif min_confidence == "medium":
+            stmt = stmt.where(
+                func.json_extract(e.c.payload_json, "$.provenance.confidence").in_(
+                    ("high", "medium")
+                )
+            )
+        stmt = stmt.order_by(e.c.edge_id.asc()).limit(limit)
 
         async with self._read_conn(conn) as read_conn:
             if limit == 0:
@@ -2187,10 +2201,16 @@ class SQLiteKnowledgeStore:
         target_kinds: Optional[Sequence[str]] = None,
         source_file_path: Optional[str] = None,
         limit: int = 200,
+        offset: int = 0,
+        order_by: Literal["observation", "source_file_path"] = "observation",
         conn: Optional[AsyncConnection] = None,
     ) -> List[ImportResolutionRecord]:
         """Query persisted ImportResolution rows paired with owning module ID and file_path."""
-        _validate_pagination(limit)
+        _validate_pagination(limit, offset=offset)
+        if order_by not in ("observation", "source_file_path"):
+            raise ValueError(
+                f"order_by must be one of 'observation' or 'source_file_path', got {order_by!r}"
+            )
         kinds_filter: Optional[List[str]] = None
         if target_kinds is not None:
             if isinstance(target_kinds, (str, bytes)):
@@ -2249,9 +2269,16 @@ class SQLiteKnowledgeStore:
             )
             if kinds_filter:
                 stmt = stmt.where(ir.c.target_kind.in_(kinds_filter))
-            stmt = stmt.order_by(ir.c.observation_id.asc(), ir.c.binding_ordinal.asc()).limit(
-                limit
+            order_cols = (
+                (
+                    src_mod_cte.c.file_path.asc(),
+                    ir.c.observation_id.asc(),
+                    ir.c.binding_ordinal.asc(),
+                )
+                if order_by == "source_file_path"
+                else (ir.c.observation_id.asc(), ir.c.binding_ordinal.asc())
             )
+            stmt = stmt.order_by(*order_cols).limit(limit).offset(offset)
         elif kinds_filter:
             # Materialize ix_import_resolutions_kind lookup before PK sort avoids scanning all snapshot rows.
             filtered_res_cte = (
@@ -2262,6 +2289,18 @@ class SQLiteKnowledgeStore:
                 )
                 .cte("filtered_import_resolutions")
                 .prefix_with("MATERIALIZED")
+            )
+            order_cols = (
+                (
+                    s.c.file_path.asc(),
+                    filtered_res_cte.c.observation_id.asc(),
+                    filtered_res_cte.c.binding_ordinal.asc(),
+                )
+                if order_by == "source_file_path"
+                else (
+                    filtered_res_cte.c.observation_id.asc(),
+                    filtered_res_cte.c.binding_ordinal.asc(),
+                )
             )
             stmt = (
                 select(
@@ -2289,13 +2328,20 @@ class SQLiteKnowledgeStore:
                         & (s.c.entity_id == filtered_res_cte.c.source_module_id),
                     )
                 )
-                .order_by(
-                    filtered_res_cte.c.observation_id.asc(),
-                    filtered_res_cte.c.binding_ordinal.asc(),
-                )
+                .order_by(*order_cols)
                 .limit(limit)
+                .offset(offset)
             )
         else:
+            order_cols = (
+                (
+                    s.c.file_path.asc(),
+                    ir.c.observation_id.asc(),
+                    ir.c.binding_ordinal.asc(),
+                )
+                if order_by == "source_file_path"
+                else (ir.c.observation_id.asc(), ir.c.binding_ordinal.asc())
+            )
             stmt = (
                 select(
                     ir.c.resolution_id.label("resolution_id"),
@@ -2323,8 +2369,9 @@ class SQLiteKnowledgeStore:
                     )
                 )
                 .where(ir.c.snapshot_id == snapshot_id)
-                .order_by(ir.c.observation_id.asc(), ir.c.binding_ordinal.asc())
+                .order_by(*order_cols)
                 .limit(limit)
+                .offset(offset)
             )
 
         async with self._read_conn(conn) as read_conn:

@@ -1,14 +1,72 @@
 """Application Settings using Pydantic Settings."""
 
+import base64
+import binascii
+import ipaddress
 import os
+import re
 import stat
+import tempfile
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal, Optional
 from urllib.parse import unquote, urlsplit
-from pydantic import Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.engine import make_url
+
+MIN_PBKDF2_ITERATIONS = 100_000
+MAX_PBKDF2_ITERATIONS = 2_000_000
+
+
+class ProvisionedCredential(BaseModel):
+    """Server-provisioned API credential mapped to a principal ID (salted PBKDF2 hash only)."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    principal_id: str = Field(..., min_length=1, max_length=128)
+    secret_hash: str = Field(..., min_length=1)
+    is_admin: bool = False
+
+    @field_validator("principal_id")
+    @classmethod
+    def _validate_principal_id(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("principal_id must be a non-empty string")
+        if cleaned == "legacy":
+            raise ValueError("principal_id cannot be reserved value 'legacy'")
+        return cleaned
+
+    @field_validator("secret_hash")
+    @classmethod
+    def _validate_secret_hash(cls, value: str) -> str:
+        parts = value.split("$")
+        if len(parts) != 4 or parts[0] != "pbkdf2_sha256":
+            raise ValueError(
+                "secret_hash must use salted PBKDF2 format 'pbkdf2_sha256$<iterations>$<salt_b64>$<digest_b64>'"
+            )
+        if not parts[1].isdigit():
+            raise ValueError("Malformed pbkdf2_sha256 iteration count")
+        try:
+            iterations = int(parts[1])
+            salt = base64.urlsafe_b64decode(parts[2].encode("ascii"))
+            digest = base64.urlsafe_b64decode(parts[3].encode("ascii"))
+        except (ValueError, UnicodeEncodeError, binascii.Error) as exc:
+            raise ValueError("Malformed pbkdf2_sha256 secret_hash encoding") from exc
+        if iterations < MIN_PBKDF2_ITERATIONS or iterations > MAX_PBKDF2_ITERATIONS:
+            raise ValueError(
+                f"PBKDF2 iterations must be between {MIN_PBKDF2_ITERATIONS} and {MAX_PBKDF2_ITERATIONS}"
+            )
+        if len(salt) < 16 or len(digest) != 32:
+            raise ValueError("secret_hash salt must be >=16 bytes and SHA-256 digest must be 32 bytes")
+        return value
+
+    def __repr__(self) -> str:
+        return (
+            f"ProvisionedCredential(principal_id={self.principal_id!r}, "
+            f"is_admin={self.is_admin!r}, secret_hash='***')"
+        )
 
 
 class Settings(BaseSettings):
@@ -42,10 +100,11 @@ class Settings(BaseSettings):
     openai_retry_delay_seconds: float = 2.0
     llm_temperature: float = 0.2
     llm_max_tokens: int = 8192
-    llm_timeout_seconds: int = 60
-    # Gemini API Retry Settings
+    llm_timeout_seconds: int = Field(default=60, gt=0)
+    # Gemini API Retry & Concurrency Settings
     gemini_max_retries: int = 2
     gemini_retry_delay_seconds: float = 5.0
+    gemini_max_concurrency: int = Field(default=8, gt=0, alias="GEMINI_MAX_CONCURRENCY")
 
     # Database Settings
     database_url: str = "sqlite+aiosqlite:///./data/agent_tasks.db"
@@ -61,7 +120,26 @@ class Settings(BaseSettings):
     sandbox_execution_timeout_seconds: int = 120
     sandbox_memory_limit: str = "2g"
     sandbox_cpu_limit: float = 2.0
+    require_docker_sandbox: bool = True
+    allow_local_sandbox_fallback: bool = False
     require_human_approval_for_destructive_actions: bool = True
+
+    @model_validator(mode="after")
+    def _validate_sandbox_settings(self) -> "Settings":
+        """Enforce fail-closed sandbox settings and disallow unsafe fallback outside development."""
+        if self.allow_local_sandbox_fallback and self.app_env != "development":
+            raise ValueError(
+                "allow_local_sandbox_fallback can only be enabled when app_env='development'"
+            )
+        if not self.require_docker_sandbox and self.app_env != "development":
+            raise ValueError(
+                "require_docker_sandbox cannot be disabled outside app_env='development'"
+            )
+        if not self.require_docker_sandbox and not self.allow_local_sandbox_fallback:
+            raise ValueError(
+                "Conflicting sandbox configuration: require_docker_sandbox=False requires allow_local_sandbox_fallback=True"
+            )
+        return self
 
     # Workflow Constraints
     max_debug_retries: int = 5
@@ -71,9 +149,269 @@ class Settings(BaseSettings):
     knowledge_database_url: str = "sqlite+aiosqlite:///./data/knowledge.db"
     knowledge_okf_root: Path = Field(default=Path("./data/knowledge_okf"))
     knowledge_context_max_chars: int = Field(default=8000, ge=500, le=100_000)
+    knowledge_tool_max_chars: int = Field(default=6000, ge=500, le=32_000)
+    knowledge_query_timeout_seconds: float = Field(default=5.0, gt=0.1, le=60.0)
+    knowledge_refresh_on_stale: bool = True
+    knowledge_max_coding_refreshes: int = Field(default=3, ge=0, le=20)
+    knowledge_max_enrichment_refreshes: int = Field(default=2, ge=0, le=10)
+    knowledge_verify_full_graph_on_every_query: bool = False
+
+    # Authentication & CORS
+    auth_enabled: bool = True
+    auth_secret_key: Optional[SecretStr] = None
+    auth_token_ttl_seconds: int = Field(default=1800, ge=60, le=3600)
+    api_credentials: list[ProvisionedCredential] = Field(default_factory=list)
+    auth_rate_limit_max_attempts: int = Field(default=10, ge=1, le=1000)
+    auth_rate_limit_window_seconds: int = Field(default=60, ge=1, le=3600)
+    cors_allowed_origins: list[str] = Field(
+        default_factory=lambda: [
+            "http://localhost:5173",
+            "http://127.0.0.1:5173",
+            "http://localhost:3000",
+            "http://127.0.0.1:3000",
+        ]
+    )
+    cors_allow_credentials: bool = False
 
     # GitHub Settings
     github_token: Optional[str] = Field(default=None, alias="GITHUB_TOKEN")
+
+    # Repository & Git Security Settings (C3)
+    allow_local_git_repositories: bool = False
+    allowed_local_git_roots: list[Path] = Field(default_factory=list)
+    allowed_git_hosts: list[str] = Field(default_factory=lambda: ["github.com"])
+    allow_arbitrary_git_hosts: bool = False
+    allow_http_git_urls: bool = False
+    git_follow_redirects: bool = False
+    git_egress_proxy_url: Optional[str] = None
+
+    @field_validator("allowed_local_git_roots", mode="before")
+    @classmethod
+    def _validate_local_git_roots_input(cls, value: object) -> object:
+        if value is None:
+            return []
+        if not isinstance(value, list):
+            return value
+        for item in value:
+            if isinstance(item, str):
+                cleaned = item.strip()
+                if not cleaned or cleaned in (".", "..") or "\x00" in item:
+                    raise ValueError(
+                        f"allowed_local_git_roots entry must be a specific non-empty path: {item!r}"
+                    )
+            elif isinstance(item, Path):
+                raw = os.fspath(item)
+                if not raw or not raw.strip() or raw.strip() in (".", "..") or "\x00" in raw:
+                    raise ValueError(
+                        f"allowed_local_git_roots entry must be a specific non-empty path: {item!r}"
+                    )
+        return value
+
+    @field_validator("allowed_git_hosts")
+    @classmethod
+    def _validate_allowed_git_hosts(cls, value: list[str]) -> list[str]:
+        hostname_re = re.compile(
+            r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$"
+        )
+        normalized: list[str] = []
+        seen: set[str] = set()
+        for raw_host in value:
+            if not isinstance(raw_host, str):
+                raise ValueError("allowed_git_hosts entries must be strings")
+            cleaned = raw_host.strip().lower()
+            if cleaned.endswith("."):
+                cleaned = cleaned[:-1]
+            if not cleaned or "*" in cleaned:
+                raise ValueError(
+                    f"Invalid or wildcard entry in allowed_git_hosts: {raw_host!r}"
+                )
+            ip_candidate = cleaned.strip("[]")
+            try:
+                ipaddress.ip_address(ip_candidate)
+            except ValueError:
+                pass
+            else:
+                raise ValueError(
+                    f"IP address literals are not permitted in allowed_git_hosts: {raw_host!r}"
+                )
+            if not hostname_re.match(cleaned) or len(cleaned) > 253:
+                raise ValueError(
+                    f"Malformed or single-label hostname in allowed_git_hosts: {raw_host!r}"
+                )
+            if cleaned not in seen:
+                seen.add(cleaned)
+                normalized.append(cleaned)
+        return normalized
+
+    @field_validator("git_egress_proxy_url")
+    @classmethod
+    def _validate_git_egress_proxy_url(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise ValueError("git_egress_proxy_url must be a string")
+        cleaned = value.strip()
+        if not cleaned or "\x00" in cleaned or any(ch.isspace() for ch in cleaned):
+            raise ValueError("git_egress_proxy_url must be a non-empty URL without whitespace")
+        parsed = urlsplit(cleaned)
+        scheme = parsed.scheme.lower()
+        if scheme not in ("http", "https"):
+            raise ValueError(
+                f"Unsupported scheme in git_egress_proxy_url: {parsed.scheme!r}"
+            )
+        if parsed.username or parsed.password:
+            raise ValueError("git_egress_proxy_url must not contain embedded credentials")
+        if parsed.query or parsed.fragment:
+            raise ValueError("git_egress_proxy_url must not contain query or fragment components")
+        if not parsed.hostname:
+            raise ValueError("git_egress_proxy_url must include a valid hostname")
+        try:
+            _ = parsed.port
+        except ValueError as exc:
+            raise ValueError(f"Invalid port in git_egress_proxy_url: {value!r}") from exc
+        if parsed.path not in ("", "/"):
+            raise ValueError("git_egress_proxy_url must not include a path component")
+        return cleaned
+
+    @staticmethod
+    def _resolve_and_validate_local_git_root(
+        root: Path, workspaces_root: Optional[Path] = None
+    ) -> Path:
+        raw_str = os.fspath(root)
+        if not raw_str or not raw_str.strip() or "\x00" in raw_str:
+            raise ValueError("allowed_local_git_roots entries must be non-empty paths")
+        abs_root = Path(os.path.abspath(raw_str))
+        resolved = abs_root.resolve(strict=False)
+
+        broad_candidates = (
+            Path(resolved.anchor),
+            Path.home(),
+            Path(tempfile.gettempdir()),
+            Path("/tmp"),
+            Path("/var/tmp"),
+            Path("/private/tmp"),
+            Path("/private/var/tmp"),
+            Path("/private/var"),
+            Path("/private"),
+            Path("/var"),
+            Path("/etc"),
+            Path("/usr"),
+            Path("/bin"),
+            Path("/sbin"),
+            Path("/opt"),
+            Path("/lib"),
+            Path("/lib64"),
+            Path("/System"),
+            Path("/Library"),
+            Path("/Applications"),
+            Path("/Users"),
+            Path("/home"),
+        )
+        broad_roots = {p.resolve(strict=False) for p in broad_candidates}
+        if resolved in broad_roots or resolved.parent == resolved or not resolved.name:
+            raise ValueError(
+                f"allowed_local_git_roots entry is overly broad or unsafe: {root!r}"
+            )
+        if workspaces_root is not None:
+            ws_resolved = Path(os.path.abspath(os.fspath(workspaces_root))).resolve(strict=False)
+            if resolved == ws_resolved or resolved.is_relative_to(ws_resolved) or ws_resolved.is_relative_to(resolved):
+                raise ValueError(
+                    f"allowed_local_git_roots entry cannot overlap workspaces_root: {root!r}"
+                )
+        if resolved.exists() and not resolved.is_dir():
+            raise ValueError(
+                f"allowed_local_git_roots entry must be a directory: {root!r}"
+            )
+        return resolved
+
+    @model_validator(mode="after")
+    def _validate_git_repository_settings(self) -> "Settings":
+        """Enforce fail-closed repository URL, local root, redirect, and egress proxy policies."""
+        if self.git_follow_redirects:
+            raise ValueError(
+                "git_follow_redirects=True is not permitted; Git HTTP redirects must remain disabled"
+            )
+
+        if self.app_env == "production":
+            if self.allow_local_git_repositories:
+                raise ValueError(
+                    "allow_local_git_repositories cannot be enabled when app_env='production'"
+                )
+            if self.allow_http_git_urls:
+                raise ValueError(
+                    "allow_http_git_urls cannot be enabled when app_env='production'"
+                )
+            if self.allow_arbitrary_git_hosts and not self.git_egress_proxy_url:
+                raise ValueError(
+                    "allow_arbitrary_git_hosts=True in production requires git_egress_proxy_url"
+                )
+
+        if self.allow_local_git_repositories and not self.allowed_local_git_roots:
+            raise ValueError(
+                "allowed_local_git_roots must be non-empty when allow_local_git_repositories=True"
+            )
+
+        self.allowed_local_git_roots = [
+            self._resolve_and_validate_local_git_root(root, self.workspaces_root)
+            for root in self.allowed_local_git_roots
+        ]
+        return self
+
+    @field_validator("cors_allowed_origins")
+    @classmethod
+    def _normalize_cors_origins(cls, value: list[str]) -> list[str]:
+        normalized: list[str] = []
+        for origin in value:
+            cleaned = origin.strip()
+            if not cleaned:
+                raise ValueError("cors_allowed_origins cannot contain empty entries")
+            if "*" in cleaned and cleaned != "*":
+                raise ValueError(
+                    f"Malformed wildcard origin in cors_allowed_origins: {origin!r}"
+                )
+            normalized.append(cleaned)
+        return normalized
+
+    @model_validator(mode="after")
+    def _validate_auth_and_cors_settings(self) -> "Settings":
+        """Enforce fail-closed auth, signing key, credential, and CORS rules."""
+        seen_principals: set[str] = set()
+        for cred in self.api_credentials:
+            if cred.principal_id in seen_principals:
+                raise ValueError(
+                    f"Duplicate principal_id in api_credentials: {cred.principal_id!r}"
+                )
+            seen_principals.add(cred.principal_id)
+
+        if self.cors_allow_credentials and "*" in self.cors_allowed_origins:
+            raise ValueError(
+                "cors_allow_credentials=True cannot be combined with wildcard '*' in cors_allowed_origins"
+            )
+        if not self.auth_enabled and self.app_env != "development":
+            raise ValueError(
+                "auth_enabled=False is only permitted when app_env='development'"
+            )
+        if self.app_env == "production":
+            if self.debug:
+                raise ValueError("debug=True is not permitted when app_env='production'")
+            secret = (
+                self.auth_secret_key.get_secret_value()
+                if self.auth_secret_key is not None
+                else ""
+            )
+            if len(secret.encode("utf-8")) < 32:
+                raise ValueError(
+                    "auth_secret_key must be at least 32 bytes when app_env='production'"
+                )
+            if not self.api_credentials:
+                raise ValueError(
+                    "At least one provisioned credential in api_credentials is required when app_env='production'"
+                )
+            if "*" in self.cors_allowed_origins:
+                raise ValueError(
+                    "Wildcard '*' in cors_allowed_origins is not permitted when app_env='production'"
+                )
+        return self
 
     @field_validator("knowledge_okf_root", mode="before")
     @classmethod

@@ -513,6 +513,112 @@ async def test_get_related_tests_for_file_module_and_symbol_targets(tmp_path: Pa
             await store.get_related_tests_for_file(snap.id, "app/other.py")
 
 
+async def test_get_related_tests_for_file_confidence_filtering_and_missing_null_confidence(
+    tmp_path: Path,
+) -> None:
+    """Verify SQL-side min_confidence filtering, edge_id ASC ordering, validation, and missing/null confidence."""
+    snap = _build_complex_snapshot(tmp_path, name="conf_filter_repo")
+    calc_sym_ids = {s.id for s in snap.symbols if s.provenance.source_file == "app/calc.py"}
+    calc_edges = [
+        e for e in snap.edges if e.relation_type == "TESTS" and e.target_id in calc_sym_ids
+    ]
+    assert len(calc_edges) == 2
+
+    # Promote one app/calc.py TESTS edge to medium, keeping one high, and add an import_only low edge via app/other.py
+    calc_edges_sorted = sorted(calc_edges, key=lambda e: e.id)
+    edge_medium = calc_edges_sorted[0].model_copy(
+        update={
+            "provenance": calc_edges_sorted[0].provenance.model_copy(update={"confidence": "medium"}),
+            "metadata": {
+                **calc_edges_sorted[0].metadata,
+                "evidence_records": [
+                    r.model_copy(update={"confidence": "medium"})
+                    for r in calc_edges_sorted[0].metadata["evidence_records"]
+                ],
+            },
+        }
+    )
+    edge_high = calc_edges_sorted[1]
+    updated_edges = [
+        edge_medium if e.id == edge_medium.id else e
+        for e in snap.edges
+    ]
+    snap_mixed = snap.model_copy(update={"edges": updated_edges})
+
+    db_url = f"sqlite+aiosqlite:///{tmp_path / 'conf_filter.db'}"
+    async with SQLiteKnowledgeStore(db_url) as store:
+        await store.save_snapshot(snap_mixed)
+
+        with pytest.raises(ValueError, match="min_confidence"):
+            await store.get_related_tests_for_file(
+                snap_mixed.id,
+                "app/calc.py",
+                min_confidence="invalid",  # type: ignore[arg-type]
+            )
+
+        res_high = await store.get_related_tests_for_file(
+            snap_mixed.id, "app/calc.py", min_confidence="high", limit=10
+        )
+        assert [m.edge.id for m in res_high] == [edge_high.id]
+        assert [m.confidence for m in res_high] == ["high"]
+
+        res_medium = await store.get_related_tests_for_file(
+            snap_mixed.id, "app/calc.py", min_confidence="medium", limit=10
+        )
+        assert [m.edge.id for m in res_medium] == [edge_medium.id, edge_high.id]
+        assert [m.confidence for m in res_medium] == ["medium", "high"]
+
+        res_all = await store.get_related_tests_for_file(
+            snap_mixed.id, "app/calc.py", min_confidence="all", limit=10
+        )
+        assert [m.edge.id for m in res_all] == [edge_medium.id, edge_high.id]
+
+        # SQLite schema permits null or missing $.provenance.confidence inside payload_json text:
+        # insert synthetic low/null/missing confidence rows directly in SQLite against app/calc.py
+        import json
+
+        null_payload = json.loads(edge_high.model_dump_json())
+        null_payload["id"] = "edge:TESTS:synthetic_null"
+        null_payload["provenance"]["confidence"] = None
+
+        missing_payload = json.loads(edge_high.model_dump_json())
+        missing_payload["id"] = "edge:TESTS:synthetic_missing"
+        del missing_payload["provenance"]["confidence"]
+
+        async with store.engine.begin() as conn:
+            for syn_id, syn_payload in (
+                ("edge:TESTS:synthetic_null", json.dumps(null_payload)),
+                ("edge:TESTS:synthetic_missing", json.dumps(missing_payload)),
+            ):
+                await conn.execute(
+                    knowledge_edges_table.insert().values(
+                        snapshot_id=snap_mixed.id,
+                        edge_id=syn_id,
+                        relation_type="TESTS",
+                        source_id=edge_high.source_id,
+                        target_id=edge_high.target_id,
+                        origin="INFERENCE",
+                        payload_json=syn_payload,
+                    )
+                )
+
+        # min_confidence='high' and 'medium' exclude null/missing confidence rows cleanly in SQL
+        filtered_high = await store.get_related_tests_for_file(
+            snap_mixed.id, "app/calc.py", min_confidence="high", limit=10
+        )
+        filtered_medium = await store.get_related_tests_for_file(
+            snap_mixed.id, "app/calc.py", min_confidence="medium", limit=10
+        )
+        assert [m.edge.id for m in filtered_high] == [edge_high.id]
+        assert [m.edge.id for m in filtered_medium] == [edge_medium.id, edge_high.id]
+
+        # Unfiltered min_confidence='all' fetches the corrupted rows and fails validation loudly
+        with pytest.raises(SnapshotPersistenceError):
+            await store.get_related_tests_for_file(
+                snap_mixed.id, "app/calc.py", min_confidence="all", limit=10
+            )
+
+
 async def test_get_frameworks_dependencies_and_import_resolutions_filters(tmp_path: Path) -> None:
     """get_frameworks_and_dependencies and get_import_resolutions filter accurately across all combinations."""
     snap = _build_complex_snapshot(tmp_path, name="fw_res_repo")
@@ -631,16 +737,15 @@ async def test_query_limits_validation_and_caller_connection_compatibility(tmp_p
                     await store.get_import_resolutions(snap.id, limit=bad_limit)
 
             for bad_offset in (-1, False):
-                if bad_offset is False:
-                    with pytest.raises(ValueError, match="offset"):
-                        await store.list_modules(snap.id, offset=bad_offset)
-                    with pytest.raises(ValueError, match="offset"):
-                        await store.find_symbols(snap.id, offset=bad_offset)
-                else:
-                    with pytest.raises(ValueError, match="offset"):
-                        await store.list_modules(snap.id, offset=bad_offset)
-                    with pytest.raises(ValueError, match="offset"):
-                        await store.find_symbols(snap.id, offset=bad_offset)
+                with pytest.raises(ValueError, match="offset"):
+                    await store.list_modules(snap.id, offset=bad_offset)
+                with pytest.raises(ValueError, match="offset"):
+                    await store.find_symbols(snap.id, offset=bad_offset)
+                with pytest.raises(ValueError, match="offset"):
+                    await store.get_import_resolutions(snap.id, offset=bad_offset)
+
+            with pytest.raises(ValueError, match="order_by"):
+                await store.get_import_resolutions(snap.id, order_by="invalid_order")  # type: ignore[arg-type]
 
             # Caller-provided transaction sees uncommitted writes before commit
             async with store.engine.begin() as tx_conn:
@@ -761,27 +866,42 @@ async def test_query_plans_use_expected_indexes_on_populated_database(tmp_path: 
             assert any("ix_edges_target" in step for step in rev_plans), rev_plans
             assert any("sqlite_autoindex_knowledge_nodes_1" in step for step in rev_plans), rev_plans
 
-            # 6. Related tests -> target_nodes via ix_nodes_type_path drives e via ix_edges_target
-            tests_plans = await explain_call(
-                store.get_related_tests_for_file(snap_a.id, "app/calc.py")
-            )
-            idx_target_lookup = next(
-                (i for i, step in enumerate(tests_plans) if "ix_nodes_type_path" in step),
-                None,
-            )
-            idx_edge_lookup = next(
-                (i for i, step in enumerate(tests_plans) if "ix_edges_target" in step),
-                None,
-            )
-            assert idx_target_lookup is not None, tests_plans
-            assert idx_edge_lookup is not None, tests_plans
-            assert idx_target_lookup < idx_edge_lookup, tests_plans
+            # 6. Related tests (all, high, medium) -> target_nodes via ix_nodes_type_path drives e via ix_edges_target
+            for conf_mode in ("all", "high", "medium"):
+                tests_plans = await explain_call(
+                    store.get_related_tests_for_file(
+                        snap_a.id,
+                        "app/calc.py",
+                        min_confidence=conf_mode,  # type: ignore[arg-type]
+                    )
+                )
+                idx_target_lookup = next(
+                    (i for i, step in enumerate(tests_plans) if "ix_nodes_type_path" in step),
+                    None,
+                )
+                idx_edge_lookup = next(
+                    (i for i, step in enumerate(tests_plans) if "ix_edges_target" in step),
+                    None,
+                )
+                assert idx_target_lookup is not None, (conf_mode, tests_plans)
+                assert idx_edge_lookup is not None, (conf_mode, tests_plans)
+                assert idx_target_lookup < idx_edge_lookup, (conf_mode, tests_plans)
 
-            # 7a. Import resolutions by target_kinds -> ix_import_resolutions_kind
+            # 7a. Import resolutions by target_kinds -> ix_import_resolutions_kind (both orderings)
             ir_kind_plans = await explain_call(
                 store.get_import_resolutions(snap_a.id, target_kinds=["internal_module"])
             )
             assert any("ix_import_resolutions_kind" in step for step in ir_kind_plans), ir_kind_plans
+
+            ir_kind_path_plans = await explain_call(
+                store.get_import_resolutions(
+                    snap_a.id,
+                    target_kinds=["internal_module"],
+                    offset=0,
+                    order_by="source_file_path",
+                )
+            )
+            assert any("ix_import_resolutions_kind" in step for step in ir_kind_path_plans), ir_kind_path_plans
 
             # 7b. Import resolutions by source_file_path -> ix_nodes_type_path + ix_import_resolutions_module
             ir_mod_plans = await explain_call(
@@ -791,3 +911,83 @@ async def test_query_plans_use_expected_indexes_on_populated_database(tmp_path: 
             assert any("ix_import_resolutions_module" in step for step in ir_mod_plans), ir_mod_plans
         finally:
             event.remove(store.engine.sync_engine, "before_cursor_execute", _on_execute)
+
+
+async def test_get_import_resolutions_source_file_path_ordering_and_pagination(tmp_path: Path) -> None:
+    """Verify source_file_path-first SQL ordering resolves percent-encoding inversion across all branches."""
+    repo = tmp_path / "ordering_repo"
+    (repo / "app").mkdir(parents=True)
+    (repo / "app" / "__init__.py").write_text("", encoding="utf-8")
+    # '[' (ASCII 91) URL-encodes as '%5B' ('%' ASCII 37 < '0' ASCII 48), inverting observation_id vs file_path
+    (repo / "app" / "a[1].py").write_text(
+        "from missing_b import b1, b2\n",
+        encoding="utf-8",
+    )
+    (repo / "app" / "a0.py").write_text(
+        "from missing_a import a1\n",
+        encoding="utf-8",
+    )
+    (repo / "app" / "c.py").write_text(
+        "from missing_c import c1\n",
+        encoding="utf-8",
+    )
+    _init_committed_repo(repo)
+    snap = build_repository_snapshot(repo)
+
+    db_url = f"sqlite+aiosqlite:///{tmp_path / 'ir_order.db'}"
+    async with SQLiteKnowledgeStore(db_url) as store:
+        await store.save_snapshot(snap)
+
+        # 1. Default order_by='observation' preserves observation_id ASC (app/a%5B1%5D.py precedes app/a0.py)
+        obs_default = await store.get_import_resolutions(snap.id)
+        assert [r.resolution.imported_name for r in obs_default] == ["b1", "b2", "a1", "c1"]
+
+        # 2. order_by='source_file_path' (kinds_filter branch) enforces (source_file_path, observation_id, binding_ordinal)
+        by_path_filtered = await store.get_import_resolutions(
+            snap.id,
+            target_kinds=["unresolved"],
+            order_by="source_file_path",
+        )
+        assert [r.resolution.imported_name for r in by_path_filtered] == ["a1", "b1", "b2", "c1"]
+        assert [r.source_file_path for r in by_path_filtered] == [
+            "app/a0.py",
+            "app/a[1].py",
+            "app/a[1].py",
+            "app/c.py",
+        ]
+
+        # 3. Non-overlapping DB-level offset pagination on kinds_filter branch
+        p1 = await store.get_import_resolutions(
+            snap.id, target_kinds=["unresolved"], limit=2, offset=0, order_by="source_file_path"
+        )
+        p2 = await store.get_import_resolutions(
+            snap.id, target_kinds=["unresolved"], limit=2, offset=2, order_by="source_file_path"
+        )
+        p3 = await store.get_import_resolutions(
+            snap.id, target_kinds=["unresolved"], limit=2, offset=4, order_by="source_file_path"
+        )
+        assert [r.resolution.imported_name for r in p1] == ["a1", "b1"]
+        assert [r.resolution.imported_name for r in p2] == ["b2", "c1"]
+        assert p3 == []
+
+        # 4. Unfiltered (else) branch and source_file_path-filtered branch support offset + source_file_path sort
+        else_page = await store.get_import_resolutions(
+            snap.id, limit=2, offset=1, order_by="source_file_path"
+        )
+        assert [r.resolution.imported_name for r in else_page] == ["b1", "b2"]
+
+        mod_page = await store.get_import_resolutions(
+            snap.id,
+            target_kinds=["unresolved"],
+            source_file_path="app/a[1].py",
+            limit=1,
+            offset=1,
+            order_by="source_file_path",
+        )
+        assert [r.resolution.imported_name for r in mod_page] == ["b2"]
+
+        # 5. Reject invalid offset & order_by
+        with pytest.raises(ValueError, match="offset"):
+            await store.get_import_resolutions(snap.id, offset=-1, order_by="source_file_path")
+        with pytest.raises(ValueError, match="order_by"):
+            await store.get_import_resolutions(snap.id, order_by="bad")  # type: ignore[arg-type]

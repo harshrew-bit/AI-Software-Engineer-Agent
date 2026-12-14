@@ -4,6 +4,16 @@
 
 export const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000').replace(/\/+$/, '');
 
+let inMemoryAccessToken: string | null = null;
+
+export function setAccessToken(token: string | null): void {
+  inMemoryAccessToken = token && token.trim() ? token.trim() : null;
+}
+
+export function getAccessToken(): string | null {
+  return inMemoryAccessToken;
+}
+
 export class ApiError extends Error {
   constructor(
     public status: number,
@@ -17,10 +27,11 @@ export class ApiError extends Error {
 
 export async function request<T>(endpoint: string, options: RequestInit = {}): Promise<T> {
   const url = `${API_BASE_URL}${endpoint.startsWith('/') ? endpoint : `/${endpoint}`}`;
-  
+
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     'Accept': 'application/json',
+    ...(inMemoryAccessToken ? { Authorization: `Bearer ${inMemoryAccessToken}` } : {}),
     ...(options.headers as Record<string, string> || {}),
   };
 

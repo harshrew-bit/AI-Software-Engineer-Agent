@@ -74,12 +74,17 @@ async def test_github_manager_dry_run():
 async def test_create_pull_request_tool_approval_gate(tmp_path, async_db_session):
     """Verify CreatePullRequestTool triggers dangerous action safety gate."""
     ws = tmp_path / "workspace"
-    git_manager = GitWorkspaceManager(task_id="task-pr-gate", workspace_path=ws)
+    pr_settings = Settings(
+        workspaces_root=tmp_path,
+        require_human_approval_for_destructive_actions=True,
+    )
+    git_manager = GitWorkspaceManager(task_id="task-pr-gate", workspace_path=ws, settings=pr_settings)
     git_manager.init_local_empty_repo()
 
     repo = TaskRepository(async_db_session)
     await repo.create_task(
         task_id="task-pr-gate",
+        owner_id="test-owner",
         repository_url="https://github.com/example/demo",
         user_instruction="Create PR for new feature",
         workspace_path=str(ws),
@@ -90,10 +95,7 @@ async def test_create_pull_request_tool_approval_gate(tmp_path, async_db_session
         workspace_path=ws,
         git_manager=git_manager,
         sandbox=LocalSubprocessSandbox(workspace_path=ws),
-        settings=Settings(
-            workspaces_root=tmp_path / "workspaces",
-            require_human_approval_for_destructive_actions=True,
-        ),
+        settings=pr_settings,
         repository=repo,
     )
 

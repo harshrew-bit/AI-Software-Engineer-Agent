@@ -15,6 +15,9 @@ from app.models.db_models import Base
 _engine: AsyncEngine | None = None
 _session_factory: async_sessionmaker[AsyncSession] | None = None
 
+# Reserved owner_id applied only when backfilling pre-migration task rows in SQLite.
+LEGACY_TASK_OWNER_ID = "legacy"
+
 
 class TaskDatabaseMigrationError(RuntimeError):
     """Raised when migrating an existing task database fails without modifying history."""
@@ -101,12 +104,52 @@ def get_session_factory() -> async_sessionmaker[AsyncSession]:
     return _session_factory
 
 
+def _ensure_tasks_owner_id_column(sync_conn: Connection) -> None:
+    """Idempotently add non-null owner_id column and index on existing SQLite tasks tables."""
+    if sync_conn.dialect.name != "sqlite":
+        return
+
+    col_rows = sync_conn.execute(text("PRAGMA table_info('tasks')")).mappings().all()
+    if not col_rows:
+        return
+
+    col_names = {str(row["name"]) for row in col_rows}
+    if "owner_id" not in col_names:
+        sync_conn.execute(
+            text(
+                f"ALTER TABLE tasks ADD COLUMN owner_id VARCHAR(128) NOT NULL DEFAULT '{LEGACY_TASK_OWNER_ID}'"
+            )
+        )
+
+    sync_conn.execute(
+        text("CREATE INDEX IF NOT EXISTS ix_tasks_owner_id ON tasks (owner_id)")
+    )
+
+
+def _ensure_approval_requests_payload_hash_column(sync_conn: Connection) -> None:
+    """Idempotently add payload_hash column on existing SQLite approval_requests tables."""
+    if sync_conn.dialect.name != "sqlite":
+        return
+
+    col_rows = sync_conn.execute(text("PRAGMA table_info('approval_requests')")).mappings().all()
+    if not col_rows:
+        return
+
+    col_names = {str(row["name"]) for row in col_rows}
+    if "payload_hash" not in col_names:
+        sync_conn.execute(
+            text("ALTER TABLE approval_requests ADD COLUMN payload_hash VARCHAR(64)")
+        )
+
+
 async def init_db(engine: Optional[AsyncEngine] = None) -> None:
     """Initialize database tables and apply idempotent schema migrations."""
     target_engine = engine if engine is not None else get_engine()
     async with target_engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+        await conn.run_sync(_ensure_tasks_owner_id_column)
         await conn.run_sync(_ensure_task_steps_unique_index)
+        await conn.run_sync(_ensure_approval_requests_payload_hash_column)
 
 
 async def get_db_session() -> AsyncGenerator[AsyncSession, None]:

@@ -33,6 +33,7 @@ class TaskModel(Base):
     __tablename__ = "tasks"
 
     id = Column(String(64), primary_key=True, index=True)
+    owner_id = Column(String(128), nullable=False, index=True)
     repository_url = Column(String(512), nullable=False)
     user_instruction = Column(Text, nullable=False)
     status = Column(String(32), default="pending", index=True, nullable=False)
@@ -117,6 +118,7 @@ class ApprovalRequestModel(Base):
     action_type = Column(String(64), nullable=False)
     tool_name = Column(String(64), nullable=False)
     action_payload = Column(Text, nullable=False)  # JSON serialized
+    payload_hash = Column(String(64), nullable=True)  # SHA-256 of canonical action_payload
     status = Column(String(32), default="pending", index=True, nullable=False)
     reviewer_feedback = Column(Text, nullable=True)
     requested_at = Column(DateTime, default=utc_now, nullable=False)

@@ -27,11 +27,32 @@ from app.tools.registry import create_default_tool_registry
 def _isolated_knowledge_settings(test_settings, tmp_path: Path, *, enabled: bool = True):
     return test_settings.model_copy(
         update={
+            "app_env": "testing",
+            "workspaces_root": tmp_path,
             "knowledge_enabled": enabled,
             "knowledge_database_url": f"sqlite+aiosqlite:///{tmp_path / 'knowledge.db'}",
-            "knowledge_okf_root": tmp_path / "knowledge_okf",
+            "knowledge_okf_root": tmp_path.parent / f"{tmp_path.name}_knowledge_okf",
         }
     )
+
+
+@pytest.fixture(autouse=True)
+def _isolated_graph_flow_env(tmp_path, test_settings, monkeypatch):
+    """Ensure GitWorkspaceManager and sandboxes in graph flow tests use isolated tmp_path settings."""
+    from app.sandbox.local import LocalSubprocessSandbox
+
+    scoped = test_settings.model_copy(
+        update={
+            "app_env": "testing",
+            "workspaces_root": tmp_path,
+        }
+    )
+    monkeypatch.setattr("app.repository.git_manager.get_settings", lambda: scoped)
+    monkeypatch.setattr(
+        "app.graph.nodes.get_sandbox",
+        lambda workspace_path, **kwargs: LocalSubprocessSandbox(workspace_path=workspace_path),
+    )
+    return scoped
 
 
 def test_should_continue_testing_edges():
@@ -665,7 +686,7 @@ async def test_allow_ephemeral_knowledge_false_skips_temporary_service_and_uses_
     assert res2["knowledge_metadata"]["fallback_used"] is False
 
     # 3. With allow_ephemeral_knowledge=False and an injected KnowledgeService, injected KS is still used
-    monkeypatch.undo()
+    monkeypatch.setattr("app.graph.nodes.KnowledgeService", KnowledgeService)
     injected_ks = KnowledgeService(settings=disabled_settings)
     try:
         ctx_injected = WorkflowContext(
@@ -683,7 +704,7 @@ async def test_allow_ephemeral_knowledge_false_skips_temporary_service_and_uses_
 
     # 4. Full graph execution with allow_ephemeral_knowledge=False works end-to-end without KS instantiation
     monkeypatch.setattr("app.graph.nodes.KnowledgeService", forbid_ks_init)
-    git_mgr = GitWorkspaceManager(task_id="task-no-eph-graph", workspace_path=ws)
+    git_mgr = GitWorkspaceManager(task_id="task-no-eph-graph", workspace_path=ws, settings=disabled_settings)
     git_mgr.init_local_empty_repo()
     (ws / "test_app.py").write_text("def test_ok():\n    assert True\n")
     git_mgr.commit("Init")

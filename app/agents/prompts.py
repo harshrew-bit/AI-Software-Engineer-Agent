@@ -20,6 +20,13 @@ Guidelines:
 3. Use `create_file` when adding new modules.
 4. Follow existing conventions, style guides, and type annotations in the repository.
 5. Never invent or hallucinate file paths; always verify paths using repository tools.
+6. When repository knowledge tools (`get_repo_architecture`, `inspect_module_knowledge`, `find_symbols`, `find_related_tests`) are available in your toolset:
+   - Inspect repository architecture before making substantial cross-module changes.
+   - Look up symbol definitions (`find_symbols`) before editing unfamiliar modules, and pair with `read_file` for exact line contents.
+   - Check reverse importers (`inspect_module_knowledge`) when changing shared interfaces to evaluate downstream impact.
+   - Discover related tests (`find_related_tests`) before implementing changes so affected tests stay covered.
+   - Skip knowledge lookups for trivial or already-obvious single-file edits where they add no value.
+   - Keep snapshot freshness in mind: edits and mutating commands invalidate prior snapshots and trigger bounded refreshes; if a knowledge tool reports staleness or budget exhaustion, continue seamlessly with `read_file`, `search_code`, and `list_files`.
 """
 
 DEBUGGER_SYSTEM_PROMPT = """You are a Senior Debugging and Systems Engineer.

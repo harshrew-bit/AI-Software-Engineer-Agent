@@ -1,11 +1,66 @@
 """File editing tools with safety verification and diff tracking."""
 
+import os
+import stat
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Optional, Tuple
 from pydantic import BaseModel, Field
 
 from app.models.enums import ToolCategory
-from app.tools.base import BaseTool, ToolExecutionContext, ToolResult
+from app.tools.base import (
+    _CURRENT_EXECUTION_APPROVED,
+    BaseTool,
+    ToolExecutionContext,
+    ToolResult,
+)
+
+
+def _open_workspace_parent_fd(
+    raw_file_path: str,
+    workspace_path: Path,
+    *,
+    create_missing: bool = False,
+) -> Tuple[int, str]:
+    """Open unresolved target's parent directory via descriptor-relative O_NOFOLLOW traversal inside workspace_path."""
+    ws_root = workspace_path.resolve()
+    raw_p = Path(raw_file_path)
+    if raw_p.is_absolute():
+        abs_p = Path(os.path.abspath(raw_file_path))
+        rel = None
+        for base in (Path(os.path.abspath(workspace_path)), ws_root):
+            try:
+                rel = abs_p.relative_to(base)
+                break
+            except ValueError:
+                continue
+        if rel is None:
+            raise ValueError(f"Path '{raw_file_path}' escapes workspace '{workspace_path}'.")
+    else:
+        norm = os.path.normpath(raw_file_path)
+        rel = Path(norm)
+        if not rel.parts or rel.parts[0] in ("", ".", "..") or ".." in rel.parts:
+            raise ValueError(f"Invalid relative workspace path: '{raw_file_path}'.")
+
+    if not rel.parts:
+        raise ValueError("Target path cannot be the workspace root directory.")
+
+    o_dir = getattr(os, "O_DIRECTORY", 0)
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    cur_fd = os.open(ws_root, os.O_RDONLY | o_dir | o_nofollow)
+    try:
+        for part in rel.parts[:-1]:
+            if create_missing:
+                try:
+                    os.mkdir(part, 0o755, dir_fd=cur_fd)
+                except FileExistsError:
+                    pass
+            next_fd = os.open(part, os.O_RDONLY | o_dir | o_nofollow, dir_fd=cur_fd)
+            os.close(cur_fd)
+            cur_fd = next_fd
+        return cur_fd, rel.parts[-1]
+    except Exception:
+        os.close(cur_fd)
+        raise
 
 
 # --- Create File Tool ---
@@ -22,18 +77,58 @@ class CreateFileTool(BaseTool):
     args_schema = CreateFileInput
     is_dangerous = False
 
-    async def _run(self, args: CreateFileInput, context: ToolExecutionContext) -> ToolResult:
+    def requires_approval(self, args: CreateFileInput, context: ToolExecutionContext) -> bool:
+        """Require approval only when overwriting an existing file."""
+        if not args.overwrite:
+            return False
         try:
             target_path = context.git_manager.validate_safe_path(args.file_path)
-            if target_path.exists() and not args.overwrite:
+            return os.path.lexists(target_path)
+        except Exception:
+            return False
+
+    async def _run(self, args: CreateFileInput, context: ToolExecutionContext) -> ToolResult:
+        parent_fd = -1
+        try:
+            context.git_manager.validate_safe_path(args.file_path)
+            parent_fd, filename = _open_workspace_parent_fd(
+                args.file_path,
+                context.workspace_path,
+                create_missing=True,
+            )
+
+            nofollow = getattr(os, "O_NOFOLLOW", 0)
+            overwrite_authorized = (
+                args.overwrite
+                and (
+                    not context.settings.require_human_approval_for_destructive_actions
+                    or _CURRENT_EXECUTION_APPROVED.get()
+                )
+            )
+            if overwrite_authorized:
+                flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | nofollow
+            else:
+                flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow
+
+            try:
+                fd = os.open(filename, flags, 0o644, dir_fd=parent_fd)
+            except FileExistsError:
                 return ToolResult(
                     tool_name=self.name,
                     success=False,
                     error=f"File '{args.file_path}' already exists. Set overwrite=True to replace it.",
                 )
 
-            target_path.parent.mkdir(parents=True, exist_ok=True)
-            target_path.write_text(args.content, encoding="utf-8")
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    raise ValueError(f"Target '{args.file_path}' is not a regular file.")
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fd = -1
+                    fh.write(args.content)
+            finally:
+                if fd >= 0:
+                    os.close(fd)
 
             line_count = len(args.content.splitlines())
             return ToolResult(
@@ -44,6 +139,9 @@ class CreateFileTool(BaseTool):
             )
         except Exception as e:
             return ToolResult(tool_name=self.name, success=False, error=str(e))
+        finally:
+            if parent_fd >= 0:
+                os.close(parent_fd)
 
 
 # --- Modify File Tool ---
@@ -72,16 +170,40 @@ class ModifyFileTool(BaseTool):
     is_dangerous = False
 
     async def _run(self, args: ModifyFileInput, context: ToolExecutionContext) -> ToolResult:
+        parent_fd = -1
+        file_fd = -1
         try:
-            target_path = context.git_manager.validate_safe_path(args.file_path)
-            if not target_path.exists() or not target_path.is_file():
+            context.git_manager.validate_safe_path(args.file_path)
+            parent_fd, filename = _open_workspace_parent_fd(
+                args.file_path,
+                context.workspace_path,
+                create_missing=False,
+            )
+            nofollow = getattr(os, "O_NOFOLLOW", 0)
+            try:
+                file_fd = os.open(filename, os.O_RDWR | nofollow, dir_fd=parent_fd)
+            except FileNotFoundError:
                 return ToolResult(
                     tool_name=self.name,
                     success=False,
                     error=f"File '{args.file_path}' does not exist or is not a file.",
                 )
 
-            current_content = target_path.read_text(encoding="utf-8")
+            st = os.fstat(file_fd)
+            if not stat.S_ISREG(st.st_mode):
+                return ToolResult(
+                    tool_name=self.name,
+                    success=False,
+                    error=f"File '{args.file_path}' does not exist or is not a file.",
+                )
+
+            raw_bytes = bytearray()
+            while True:
+                chunk_bytes = os.read(file_fd, 65536)
+                if not chunk_bytes:
+                    break
+                raw_bytes.extend(chunk_bytes)
+            current_content = bytes(raw_bytes).decode("utf-8")
             updated_content = current_content
 
             for idx, chunk in enumerate(args.replacements, start=1):
@@ -108,7 +230,12 @@ class ModifyFileTool(BaseTool):
 
                 updated_content = updated_content.replace(chunk.old_content, chunk.new_content, 1)
 
-            target_path.write_text(updated_content, encoding="utf-8")
+            encoded = updated_content.encode("utf-8")
+            os.lseek(file_fd, 0, os.SEEK_SET)
+            os.ftruncate(file_fd, 0)
+            written = 0
+            while written < len(encoded):
+                written += os.write(file_fd, encoded[written:])
 
             return ToolResult(
                 tool_name=self.name,
@@ -118,6 +245,11 @@ class ModifyFileTool(BaseTool):
             )
         except Exception as e:
             return ToolResult(tool_name=self.name, success=False, error=str(e))
+        finally:
+            if file_fd >= 0:
+                os.close(file_fd)
+            if parent_fd >= 0:
+                os.close(parent_fd)
 
 
 # --- Delete File Tool ---
@@ -133,27 +265,43 @@ class DeleteFileTool(BaseTool):
     is_dangerous = True  # Triggers HITL approval checkpoint
 
     async def _run(self, args: DeleteFileInput, context: ToolExecutionContext) -> ToolResult:
+        parent_fd = -1
         try:
-            target_path = context.git_manager.validate_safe_path(args.file_path)
-            if not target_path.exists():
+            context.git_manager.validate_safe_path(args.file_path)
+            parent_fd, filename = _open_workspace_parent_fd(
+                args.file_path,
+                context.workspace_path,
+                create_missing=False,
+            )
+            try:
+                st = os.lstat(filename, dir_fd=parent_fd)
+            except FileNotFoundError:
                 return ToolResult(
                     tool_name=self.name,
                     success=False,
                     error=f"File '{args.file_path}' does not exist.",
                 )
 
-            if target_path.is_file():
-                target_path.unlink()
+            if stat.S_ISLNK(st.st_mode):
+                return ToolResult(
+                    tool_name=self.name,
+                    success=False,
+                    error=f"Refusing to delete symlink '{args.file_path}'.",
+                )
+            if stat.S_ISREG(st.st_mode):
+                os.unlink(filename, dir_fd=parent_fd)
                 return ToolResult(
                     tool_name=self.name,
                     success=True,
                     output=f"Successfully deleted file '{args.file_path}'.",
                 )
-            else:
-                return ToolResult(
-                    tool_name=self.name,
-                    success=False,
-                    error=f"'{args.file_path}' is a directory, not a file.",
-                )
+            return ToolResult(
+                tool_name=self.name,
+                success=False,
+                error=f"'{args.file_path}' is a directory, not a file.",
+            )
         except Exception as e:
             return ToolResult(tool_name=self.name, success=False, error=str(e))
+        finally:
+            if parent_fd >= 0:
+                os.close(parent_fd)

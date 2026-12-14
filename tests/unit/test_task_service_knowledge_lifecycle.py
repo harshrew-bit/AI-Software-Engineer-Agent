@@ -19,22 +19,47 @@ from app.llm.base import LLMResponse, ToolCallRequest
 from app.llm.mock import MockLLMClient
 from app.models.enums import TaskStatus, WorkflowPhase
 from app.models.state import PlanStep
+from app.sandbox.local import LocalSubprocessSandbox
 from app.services.task_service import TaskManagerService
 
 
+@pytest.fixture(autouse=True)
+def _mock_local_sandbox_for_lifecycle_tests(monkeypatch, tmp_path, test_settings):
+    """Use LocalSubprocessSandbox and isolated git/workspace settings in lifecycle tests."""
+    isolated = _isolated_settings(test_settings, tmp_path)
+    monkeypatch.setattr("app.repository.git_manager.get_settings", lambda: isolated)
+    monkeypatch.setattr(
+        "app.graph.nodes.get_sandbox",
+        lambda workspace_path, **kwargs: LocalSubprocessSandbox(workspace_path=workspace_path),
+    )
+    monkeypatch.setattr(
+        "app.services.task_service.get_sandbox",
+        lambda workspace_path, **kwargs: LocalSubprocessSandbox(workspace_path=workspace_path),
+    )
+
+
 def _isolated_settings(test_settings, tmp_path: Path, *, enabled: bool = True):
+    ws_root = tmp_path / "workspaces"
+    remotes_root = tmp_path / "remotes"
+    ws_root.mkdir(parents=True, exist_ok=True)
+    remotes_root.mkdir(parents=True, exist_ok=True)
     return test_settings.model_copy(
         update={
+            "app_env": "testing",
+            "allow_local_git_repositories": True,
+            "allowed_local_git_roots": [remotes_root],
             "knowledge_enabled": enabled,
             "knowledge_database_url": f"sqlite+aiosqlite:///{tmp_path / 'knowledge.db'}",
             "knowledge_okf_root": tmp_path / "knowledge_okf",
-            "workspaces_root": tmp_path / "workspaces",
+            "workspaces_root": ws_root,
         }
     )
 
 
 def _init_bare_remote_and_seed(tmp_path: Path, name: str, files: Dict[str, str]) -> Path:
-    remote_dir = tmp_path / f"remote_{name}.git"
+    remotes_dir = tmp_path / "remotes"
+    remotes_dir.mkdir(parents=True, exist_ok=True)
+    remote_dir = remotes_dir / f"remote_{name}.git"
     git.Repo.init(str(remote_dir), bare=True)
 
     seed_dir = tmp_path / f"seed_{name}"
@@ -332,6 +357,7 @@ async def test_shutdown_does_not_cancel_active_workflow_tasks_and_explicit_cance
     repo = TaskRepository(async_db_session)
     await repo.create_task(
         task_id="task-explicit-cancel",
+        owner_id="test-owner",
         repository_url="https://github.com/example/cancel",
         user_instruction="Cancel explicitly",
         workspace_path=str(tmp_path / "ws_cancel"),
@@ -346,7 +372,7 @@ async def test_shutdown_does_not_cancel_active_workflow_tasks_and_explicit_cance
     svc._active_tasks["task-explicit-cancel"] = cancel_bg
     await cancel_started.wait()
 
-    cancelled = await svc.cancel_task("task-explicit-cancel", async_db_session)
+    cancelled = await svc.cancel_task("task-explicit-cancel", async_db_session, owner_id="test-owner")
     assert cancelled is True
     with pytest.raises(asyncio.CancelledError):
         await cancel_bg
@@ -504,10 +530,11 @@ async def test_approval_pause_persists_minimal_snapshot_and_resumes_freshness_ve
         await init_db(engine)
         monkeypatch.setattr("app.services.task_service.get_session_factory", lambda: _SessionFactoryWrapper(sf))
 
-        ws = tmp_path / "ws_appr_flow"
+        ws = tmp_path / "workspaces" / "ws_appr_flow"
         async with sf() as s:
             await TaskRepository(s).create_task(
                 task_id="task-appr-know",
+                owner_id="test-owner",
                 repository_url=str(remote_dir),
                 user_instruction="Inspect and pause",
                 workspace_path=str(ws),
@@ -611,7 +638,8 @@ async def test_approval_pause_persists_minimal_snapshot_and_resumes_freshness_ve
                     approved=False,
                     feedback="Keep file intact",
                     session=resolve_s,
-                )
+
+                    owner_id="test-owner",                )
                 assert ok is True
 
             bg = svc._active_tasks.get("task-appr-know")
@@ -653,10 +681,11 @@ async def test_approval_resume_rebuilds_snapshot_when_workspace_mutates_and_supp
         await init_db(engine)
         monkeypatch.setattr("app.services.task_service.get_session_factory", lambda: _SessionFactoryWrapper(sf))
 
-        ws = tmp_path / "ws_appr_repeat"
+        ws = tmp_path / "workspaces" / "ws_appr_repeat"
         async with sf() as s:
             await TaskRepository(s).create_task(
                 task_id="task-appr-repeat",
+                owner_id="test-owner",
                 repository_url=str(remote_dir),
                 user_instruction="Repeated pauses",
                 workspace_path=str(ws),
@@ -749,7 +778,8 @@ async def test_approval_resume_rebuilds_snapshot_when_workspace_mutates_and_supp
                     approved=True,
                     feedback="Delete first",
                     session=res1_s,
-                )
+
+                    owner_id="test-owner",                )
             bg1 = svc._active_tasks.get("task-appr-repeat")
             if bg1 is not None:
                 await bg1
@@ -784,7 +814,8 @@ async def test_approval_resume_rebuilds_snapshot_when_workspace_mutates_and_supp
                     approved=True,
                     feedback="Approve dry-run PR",
                     session=res2_s,
-                )
+
+                    owner_id="test-owner",                )
             bg2 = svc._active_tasks.get("task-appr-repeat")
             if bg2 is not None:
                 await bg2
@@ -822,6 +853,7 @@ async def test_concurrent_resolve_approval_allows_only_one_resumption(
             repo = TaskRepository(s)
             await repo.create_task(
                 task_id="task-conc-appr",
+                owner_id="test-owner",
                 repository_url="https://github.com/example/conc",
                 user_instruction="Approve once",
                 workspace_path=str(ws),
@@ -871,7 +903,8 @@ async def test_concurrent_resolve_approval_allows_only_one_resumption(
                     approved=False,
                     feedback="first",
                     session=s1,
-                )
+
+                    owner_id="test-owner",                )
 
         async def _call_two():
             async with sf() as s2:
@@ -882,7 +915,8 @@ async def test_concurrent_resolve_approval_allows_only_one_resumption(
                     approved=False,
                     feedback="second",
                     session=s2,
-                )
+
+                    owner_id="test-owner",                )
 
         t1 = asyncio.create_task(_call_one())
         t2 = asyncio.create_task(_call_two())
@@ -920,6 +954,7 @@ async def test_missing_and_malformed_approval_snapshots_fail_safely(
             repo = TaskRepository(s)
             await repo.create_task(
                 task_id="task-missing-snap",
+                owner_id="test-owner",
                 repository_url="https://github.com/example/bad",
                 user_instruction="Missing snap",
                 workspace_path=str(tmp_path / "ws_missing"),
@@ -945,7 +980,8 @@ async def test_missing_and_malformed_approval_snapshots_fail_safely(
                     approved=True,
                     feedback=None,
                     session=s,
-                )
+
+                    owner_id="test-owner",                )
 
         async with sf() as s:
             t_check = await TaskRepository(s).get_task("task-missing-snap", include_relations=True)
@@ -967,6 +1003,7 @@ async def test_missing_and_malformed_approval_snapshots_fail_safely(
                 repo = TaskRepository(s)
                 await repo.create_task(
                     task_id=tid,
+                    owner_id="test-owner",
                     repository_url="https://github.com/example/bad",
                     user_instruction="Bad snap",
                     workspace_path=str(tmp_path / f"ws_bad_{idx}"),
@@ -1001,7 +1038,8 @@ async def test_missing_and_malformed_approval_snapshots_fail_safely(
                         approved=True,
                         feedback=None,
                         session=s,
-                    )
+
+                        owner_id="test-owner",                    )
 
             async with sf() as s:
                 t_bad = await TaskRepository(s).get_task(tid, include_relations=True)
@@ -1025,7 +1063,8 @@ async def test_missing_and_malformed_approval_snapshots_fail_safely(
                 approved=False,
                 feedback="ok without knowledge",
                 session=s,
-            )
+
+                owner_id="test-owner",            )
         assert captured_initial[0]["knowledge_snapshot_id"] is None
         bg_dis = svc_disabled._active_tasks.get("task-missing-snap")
         if bg_dis is not None:
@@ -1054,10 +1093,11 @@ async def test_enabled_knowledge_requires_valid_snapshot_on_pause_without_partia
 
         for idx, bad_val in enumerate(bad_snapshot_values):
             tid = f"task-pause-bad-{idx}"
-            ws = tmp_path / f"ws_pause_bad_{idx}"
+            ws = tmp_path / "workspaces" / f"ws_pause_bad_{idx}"
             async with sf() as s:
                 await TaskRepository(s).create_task(
                     task_id=tid,
+                    owner_id="test-owner",
                     repository_url=str(remote_dir),
                     user_instruction="Trigger pause without valid snapshot",
                     workspace_path=str(ws),
@@ -1120,10 +1160,11 @@ async def test_disabled_knowledge_pauses_cleanly_without_snapshot_and_resumes_li
         await init_db(engine)
         monkeypatch.setattr("app.services.task_service.get_session_factory", lambda: _SessionFactoryWrapper(sf))
 
-        ws = tmp_path / "ws_disabled_pause"
+        ws = tmp_path / "workspaces" / "ws_disabled_pause"
         async with sf() as s:
             await TaskRepository(s).create_task(
                 task_id="task-disabled-flow",
+                owner_id="test-owner",
                 repository_url=str(remote_dir),
                 user_instruction="Delete obsolete.py",
                 workspace_path=str(ws),
@@ -1185,7 +1226,8 @@ async def test_disabled_knowledge_pauses_cleanly_without_snapshot_and_resumes_li
                     approved=True,
                     feedback="Approved",
                     session=s,
-                )
+
+                    owner_id="test-owner",                )
 
             bg = svc._active_tasks.get("task-disabled-flow")
             if bg is not None:
@@ -1228,6 +1270,7 @@ async def test_repeated_pause_cannot_reuse_stale_snapshot_when_latest_step_inval
                 repo = TaskRepository(s)
                 await repo.create_task(
                     task_id=tid,
+                    owner_id="test-owner",
                     repository_url="https://github.com/example/stale",
                     user_instruction="Stale guard",
                     workspace_path=str(tmp_path / f"ws_{tid}"),
@@ -1263,7 +1306,8 @@ async def test_repeated_pause_cannot_reuse_stale_snapshot_when_latest_step_inval
                         approved=True,
                         feedback=None,
                         session=s,
-                    )
+
+                        owner_id="test-owner",                    )
 
             async with sf() as s:
                 check = await TaskRepository(s).get_task(tid, include_relations=True)
@@ -1310,6 +1354,7 @@ async def test_disabled_knowledge_restoration_tolerates_missing_unrelated_and_ma
                 repo = TaskRepository(s)
                 await repo.create_task(
                     task_id=tid,
+                    owner_id="test-owner",
                     repository_url="https://github.com/example/dis",
                     user_instruction="Disabled restore check",
                     workspace_path=str(tmp_path / f"ws_{tid}"),
@@ -1347,7 +1392,8 @@ async def test_disabled_knowledge_restoration_tolerates_missing_unrelated_and_ma
                         approved=False,
                         feedback="strict check",
                         session=s,
-                    )
+
+                        owner_id="test-owner",                    )
 
             # 2. With knowledge_enabled=False, restoration returns None without error or stale fallback
             async with sf() as s:
@@ -1357,7 +1403,8 @@ async def test_disabled_knowledge_restoration_tolerates_missing_unrelated_and_ma
                     approved=False,
                     feedback="disabled ok",
                     session=s,
-                )
+
+                    owner_id="test-owner",                )
                 assert ok is True
 
             bg = svc_disabled._active_tasks.get(tid)

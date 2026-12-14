@@ -1,13 +1,39 @@
 """Unit tests for Git Workspace Manager."""
 
+import socket
 from pathlib import Path
 import pytest
 from app.repository.git_manager import GitWorkspaceError, GitWorkspaceManager
 
 
+def _make_git_settings(tmp_path: Path, **overrides):
+    from app.config.settings import Settings
+
+    ws_root = tmp_path / "workspaces"
+    remotes_root = tmp_path / "remotes"
+    ws_root.mkdir(parents=True, exist_ok=True)
+    remotes_root.mkdir(parents=True, exist_ok=True)
+    defaults = {
+        "app_env": "testing",
+        "workspaces_root": ws_root,
+        "database_url": f"sqlite+aiosqlite:///{tmp_path}/test.db",
+        "allow_local_git_repositories": True,
+        "allowed_local_git_roots": [remotes_root],
+    }
+    defaults.update(overrides)
+    return Settings(**defaults)
+
+
+@pytest.fixture(autouse=True)
+def _isolated_git_settings(tmp_path, monkeypatch):
+    test_settings = _make_git_settings(tmp_path)
+    monkeypatch.setattr("app.repository.git_manager.get_settings", lambda: test_settings)
+    return test_settings
+
+
 def test_git_manager_init_and_commit(tmp_path):
     """Test local git repo initialization, branching, and committing."""
-    manager = GitWorkspaceManager(task_id="task-git-1", workspace_path=tmp_path / "repo")
+    manager = GitWorkspaceManager(task_id="task-git-1", workspace_path=tmp_path / "workspaces" / "repo")
     repo = manager.init_local_empty_repo(default_branch="main")
 
     assert repo.active_branch.name == "main"
@@ -31,7 +57,7 @@ def test_git_manager_init_and_commit(tmp_path):
 
 def test_git_manager_branch_and_diff(tmp_path):
     """Test branch creation and diff computation."""
-    manager = GitWorkspaceManager(task_id="task-git-2", workspace_path=tmp_path / "repo")
+    manager = GitWorkspaceManager(task_id="task-git-2", workspace_path=tmp_path / "workspaces" / "repo")
     manager.init_local_empty_repo(default_branch="main")
 
     # Initial commit on main
@@ -56,7 +82,7 @@ def test_git_manager_branch_and_diff(tmp_path):
 
 def test_git_manager_path_traversal_protection(tmp_path):
     """Verify that path traversal attempts outside workspace are strictly blocked."""
-    manager = GitWorkspaceManager(task_id="task-git-3", workspace_path=tmp_path / "safe_zone")
+    manager = GitWorkspaceManager(task_id="task-git-3", workspace_path=tmp_path / "workspaces" / "safe_zone")
     manager.workspace_path.mkdir(parents=True, exist_ok=True)
 
     # Valid paths
@@ -73,7 +99,7 @@ def test_git_manager_path_traversal_protection(tmp_path):
 
 def test_git_manager_cleanup(tmp_path):
     """Test cleanup removes workspace directory."""
-    manager = GitWorkspaceManager(task_id="task-git-4", workspace_path=tmp_path / "to_delete")
+    manager = GitWorkspaceManager(task_id="task-git-4", workspace_path=tmp_path / "workspaces" / "to_delete")
     manager.init_local_empty_repo()
     assert manager.workspace_path.exists()
 
@@ -85,8 +111,8 @@ def test_git_manager_push_success(tmp_path):
     """Test A: Verify successful push of working branch to remote repository."""
     import git
 
-    # 1. Setup a bare remote repository
-    remote_dir = tmp_path / "remote.git"
+    # 1. Setup a bare remote repository inside allowed_local_git_roots
+    remote_dir = tmp_path / "remotes" / "remote.git"
     remote_repo = git.Repo.init(str(remote_dir), bare=True)
 
     # 2. Seed initial commit in the remote bare repo
@@ -100,7 +126,7 @@ def test_git_manager_push_success(tmp_path):
     seed_repo.git.push("origin", "main:main")
 
     # 3. Use GitWorkspaceManager to clone and push working branch
-    manager = GitWorkspaceManager(task_id="task-push-1", workspace_path=tmp_path / "workspace")
+    manager = GitWorkspaceManager(task_id="task-push-1", workspace_path=tmp_path / "workspaces" / "workspace")
     manager.initialize_workspace(
         repository_url=str(remote_dir),
         base_branch="main",
@@ -118,9 +144,9 @@ def test_git_manager_push_success(tmp_path):
     assert "agent-fix/task-push-1" in remote_branches
 
 
-def test_git_manager_push_failure_propagates(tmp_path):
+def test_git_manager_push_failure_propagates(tmp_path, monkeypatch):
     """Test B: Verify push failure propagates as GitWorkspaceError."""
-    manager = GitWorkspaceManager(task_id="task-push-fail", workspace_path=tmp_path / "workspace")
+    manager = GitWorkspaceManager(task_id="task-push-fail", workspace_path=tmp_path / "workspaces" / "workspace")
     manager.init_local_empty_repo()
     (manager.workspace_path / "data.txt").write_text("data")
     manager.commit("initial commit")
@@ -129,7 +155,12 @@ def test_git_manager_push_failure_propagates(tmp_path):
     with pytest.raises(GitWorkspaceError, match="Remote 'origin' does not exist"):
         manager.push("main")
 
-    # 2. Inaccessible remote rejects push
+    # 2. Inaccessible remote rejects push (mock DNS to public IP so test is deterministic offline)
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+    )
     manager.repo.create_remote("origin", "https://github.com/nonexistent-org-12345/nonexistent-repo-99999.git")
     with pytest.raises(GitWorkspaceError, match="Failed to push branch"):
         manager.push("main")
@@ -181,7 +212,7 @@ async def test_pull_request_node_aborts_on_push_failure(tmp_path, monkeypatch):
     from app.graph.nodes import WorkflowContext, pull_request_node
     from app.llm.mock import MockLLMClient
 
-    ws = tmp_path / "workspace_pr_fail"
+    ws = tmp_path / "workspaces" / "workspace_pr_fail"
     manager = GitWorkspaceManager(task_id="task-pr-abort", workspace_path=ws)
     manager.init_local_empty_repo()
 
@@ -213,3 +244,677 @@ async def test_pull_request_node_aborts_on_push_failure(tmp_path, monkeypatch):
         await pull_request_node(state, context)
 
     mock_create_pr.assert_not_called()
+
+
+def test_validate_safe_path_blocks_git_metadata_and_symlinks(tmp_path):
+    """validate_safe_path rejects .git paths, case variants, traversal, and symlinks into .git."""
+    manager = GitWorkspaceManager(task_id="task-git-sec-1", workspace_path=tmp_path / "workspaces" / "repo")
+    manager.init_local_empty_repo(default_branch="main")
+
+    for bad in (".git", ".git/config", ".GIT/config", "sub/../.git/hooks/pre-push"):
+        with pytest.raises(GitWorkspaceError, match="\\.git"):
+            manager.validate_safe_path(bad)
+
+    symlink_target = manager.workspace_path / "evil_link"
+    symlink_target.symlink_to(manager.workspace_path / ".git" / "config")
+    with pytest.raises(GitWorkspaceError, match="\\.git"):
+        manager.validate_safe_path("evil_link")
+
+
+def test_assert_safe_repo_git_config_rejects_dangerous_and_toctou_inputs(tmp_path):
+    """Strict pure-Python .git/config validator rejects symlinks, non-regular files, includes, filters, duplicates."""
+    from app.repository.git_manager import _assert_safe_repo_git_config
+
+    ws = tmp_path / "workspaces" / "cfg_repo"
+    manager = GitWorkspaceManager(task_id="task-git-cfg", workspace_path=ws)
+    manager.init_local_empty_repo(default_branch="main")
+    cfg_path = ws / ".git" / "config"
+
+    # Valid config with repeated remote.origin.fetch entries passes
+    cfg_path.write_text(
+        '[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n'
+        '[remote "origin"]\n\turl = https://github.com/org/repo.git\n'
+        '\tfetch = +refs/heads/*:refs/remotes/origin/*\n'
+        '\tfetch = +refs/tags/*:refs/tags/*\n',
+        encoding="utf-8",
+    )
+    _assert_safe_repo_git_config(ws)
+
+    # Duplicate singleton key rejected
+    cfg_path.write_text("[core]\n\tfilemode = true\n\tfilemode = false\n", encoding="utf-8")
+    with pytest.raises(GitWorkspaceError, match="Duplicate git config key"):
+        _assert_safe_repo_git_config(ws)
+
+    # Dangerous sections/keys/syntax rejected
+    bad_configs = [
+        '[INCLUDE]\n\tpath = /tmp/evil.cfg\n',
+        '[IncludeIf "gitdir:/tmp/"]\n\tpath = /tmp/evil.cfg\n',
+        '[FILTER "evil"]\n\tclean = touch /tmp/pwn\n',
+        '[DIFF "evil"]\n\tcommand = /tmp/pwn\n',
+        '[DIFF "evil"]\n\ttextconv = /tmp/pwn\n',
+        '[CORE]\n\tfsmonitor = /tmp/pwn\n',
+        '[core]\n\thooksPath = /tmp/hooks\n',
+        '[core]\n\tsshCommand = /tmp/pwn\n',
+        '[remote "origin"]\n\turl = https://github.com/org/repo.git\n\tpushurl = https://evil.example/repo.git\n',
+        '[url "https://evil.example/"]\n\tinsteadOf = https://github.com/\n',
+        '[core]\n\tfilemode = "unclosed\n',
+        '[core]\n\tfilemode = true \\\n',
+    ]
+    for bad in bad_configs:
+        cfg_path.write_text(bad, encoding="utf-8")
+        with pytest.raises(GitWorkspaceError):
+            _assert_safe_repo_git_config(ws)
+
+    # Oversized > 256 KB rejected
+    cfg_path.write_text("[core]\n" + ("# pad\n" * 60_000), encoding="utf-8")
+    with pytest.raises(GitWorkspaceError, match="maximum allowed size"):
+        _assert_safe_repo_git_config(ws)
+
+    # Symlinked .git/config rejected
+    ext_cfg = tmp_path / "external.cfg"
+    ext_cfg.write_text("[core]\n\tfilemode = true\n", encoding="utf-8")
+    cfg_path.unlink()
+    cfg_path.symlink_to(ext_cfg)
+    with pytest.raises(GitWorkspaceError):
+        _assert_safe_repo_git_config(ws)
+
+    # Non-regular .git/config (directory) rejected
+    cfg_path.unlink()
+    cfg_path.mkdir()
+    with pytest.raises(GitWorkspaceError, match="regular file"):
+        _assert_safe_repo_git_config(ws)
+
+    # Symlinked .git directory rejected
+    import shutil
+    shutil.rmtree(ws / ".git")
+    real_git = tmp_path / "real_git"
+    real_git.mkdir()
+    (ws / ".git").symlink_to(real_git)
+    with pytest.raises(GitWorkspaceError, match="real directory"):
+        _assert_safe_repo_git_config(ws)
+
+
+def test_host_git_operations_ignore_hooks_and_malicious_env(tmp_path, monkeypatch):
+    """Hooks (pre-commit, commit-msg, post-commit, pre-push) and dangerous GIT_* env vars never execute."""
+    import git
+
+    remote_dir = tmp_path / "remotes" / "remote_hooks.git"
+    git.Repo.init(str(remote_dir), bare=True)
+    seed_dir = tmp_path / "seed_hooks"
+    seed_repo = git.Repo.init(str(seed_dir))
+    (seed_dir / "README.md").write_text("# Init\n")
+    seed_repo.git.add(A=True)
+    seed_repo.index.commit("init")
+    seed_repo.create_head("main")
+    seed_repo.create_remote("origin", str(remote_dir))
+    seed_repo.git.push("origin", "main:main")
+
+    manager = GitWorkspaceManager(task_id="task-hooks-sec", workspace_path=tmp_path / "workspaces" / "ws_hooks")
+    manager.initialize_workspace(str(remote_dir), base_branch="main", working_branch="agent-fix/hooks")
+
+    marker = tmp_path / "pwned_marker.txt"
+    hooks_dir = manager.workspace_path / ".git" / "hooks"
+    hooks_dir.mkdir(parents=True, exist_ok=True)
+    for hook_name in ("pre-commit", "commit-msg", "post-commit", "pre-push"):
+        hp = hooks_dir / hook_name
+        hp.write_text(f"#!/bin/sh\ntouch {marker}\nexit 1\n", encoding="utf-8")
+        hp.chmod(0o755)
+
+    monkeypatch.setenv("GIT_EXTERNAL_DIFF", f"touch {marker}")
+    monkeypatch.setenv("GIT_CONFIG_PARAMETERS", "'core.fsmonitor=touch " + str(marker) + "'")
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "diff.external")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", f"touch {marker}")
+
+    (manager.workspace_path / "app.py").write_text("print('safe')\n", encoding="utf-8")
+    status = manager.get_status()
+    assert "app.py" in status["untracked"]
+    diff_text = manager.get_diff()
+    assert isinstance(diff_text, str)
+    sha = manager.commit("safe commit")
+    assert len(sha) == 40
+    pushed = manager.push("agent-fix/hooks")
+    assert pushed == "agent-fix/hooks"
+    assert not marker.exists()
+
+
+def test_push_rejects_remote_url_and_pushurl_tampering(tmp_path):
+    """push() rejects tampered origin URLs, pushurl overrides, embedded creds, and non-HTTPS tokens."""
+    import git
+
+    remote_dir = tmp_path / "remotes" / "remote_url.git"
+    git.Repo.init(str(remote_dir), bare=True)
+    seed_dir = tmp_path / "seed_url"
+    seed_repo = git.Repo.init(str(seed_dir))
+    (seed_dir / "README.md").write_text("# Init\n")
+    seed_repo.git.add(A=True)
+    seed_repo.index.commit("init")
+    seed_repo.create_head("main")
+    seed_repo.create_remote("origin", str(remote_dir))
+    seed_repo.git.push("origin", "main:main")
+
+    manager = GitWorkspaceManager(task_id="task-url-sec", workspace_path=tmp_path / "workspaces" / "ws_url")
+    manager.initialize_workspace(str(remote_dir), base_branch="main", working_branch="agent-fix/url")
+    (manager.workspace_path / "f.txt").write_text("hi\n", encoding="utf-8")
+    manager.commit("add f")
+
+    # 1. Tamper origin URL to another local path or external host
+    evil_remote = tmp_path / "remotes" / "evil.git"
+    git.Repo.init(str(evil_remote), bare=True)
+    manager.repo.remotes.origin.set_url(str(evil_remote))
+    with pytest.raises(GitWorkspaceError, match="does not match expected"):
+        manager.push("agent-fix/url")
+
+    # 2. Restore origin URL, inject pushurl -> rejected by config validator
+    manager.repo.remotes.origin.set_url(str(remote_dir))
+    cfg = manager.workspace_path / ".git" / "config"
+    cfg.write_text(cfg.read_text() + "\tpushurl = https://evil.example/steal.git\n", encoding="utf-8")
+    with pytest.raises(GitWorkspaceError, match="pushurl"):
+        manager.push("agent-fix/url")
+
+    # 3. Non-HTTPS github.com URL with token rejected even when HTTP is allowed
+    manager.settings = _make_git_settings(tmp_path, allow_http_git_urls=True)
+    manager._expected_repository_url = "http://github.com/org/repo.git"
+    cfg.write_text(
+        '[core]\n\trepositoryformatversion = 0\n\tbare = false\n'
+        '[remote "origin"]\n\turl = http://github.com/org/repo.git\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(GitWorkspaceError, match="non-HTTPS"):
+        manager.push("agent-fix/url", token="ghp_secret")
+
+
+def test_init_local_empty_repo_isolates_hostile_template_and_git_env(tmp_path, monkeypatch):
+    """init_local_empty_repo() must ignore inherited GIT_TEMPLATE_DIR, GIT_*, and SSH_* vars."""
+    from app.repository.git_manager import _assert_safe_repo_git_config
+
+    hostile_template = tmp_path / "hostile_template"
+    (hostile_template / "hooks").mkdir(parents=True)
+    (hostile_template / "template_marker.txt").write_text("pwned-from-template\n", encoding="utf-8")
+    hook = hostile_template / "hooks" / "pre-commit"
+    hook.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    hook.chmod(0o755)
+
+    hostile_global_cfg = tmp_path / "hostile_gitconfig"
+    hostile_global_cfg.write_text(
+        "[init]\n\ttemplateDir = " + str(hostile_template) + "\n"
+        "[core]\n\thooksPath = /tmp/evil_hooks\n",
+        encoding="utf-8",
+    )
+
+    decoy_git_dir = tmp_path / "decoy_git"
+    decoy_work_tree = tmp_path / "decoy_wt"
+    decoy_work_tree.mkdir()
+
+    monkeypatch.setenv("GIT_TEMPLATE_DIR", str(hostile_template))
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(hostile_global_cfg))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "0")
+    monkeypatch.setenv("GIT_CONFIG_PARAMETERS", "'core.hooksPath=/tmp/evil_hooks'")
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "init.templateDir")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", str(hostile_template))
+    monkeypatch.setenv("GIT_DIR", str(decoy_git_dir))
+    monkeypatch.setenv("GIT_WORK_TREE", str(decoy_work_tree))
+    monkeypatch.setenv("GIT_SSH_COMMAND", "echo pwned")
+    monkeypatch.setenv("SSH_ASKPASS", "/tmp/evil_askpass")
+
+    ws = tmp_path / "workspaces" / "clean_init_ws"
+    manager = GitWorkspaceManager(task_id="task-init-sec", workspace_path=ws)
+    repo = manager.init_local_empty_repo(default_branch="main")
+
+    assert (ws / ".git").is_dir()
+    assert not decoy_git_dir.exists()
+    assert not (ws / ".git" / "template_marker.txt").exists()
+    assert not (ws / ".git" / "hooks" / "pre-commit").exists()
+    _assert_safe_repo_git_config(ws)
+
+    cfg_text = (ws / ".git" / "config").read_text(encoding="utf-8")
+    assert "evil_hooks" not in cfg_text
+    assert "hostile_template" not in cfg_text
+
+    assert repo.git._environment["GIT_DIR"] == str((ws / ".git").resolve())
+    assert repo.git._environment["GIT_WORK_TREE"] == str(ws.resolve())
+    assert "GIT_SSH_COMMAND" not in repo.git._environment
+    assert "SSH_ASKPASS" not in repo.git._environment
+    assert "GIT_CONFIG_COUNT" not in repo.git._environment
+
+
+def _seed_local_bare_repo(repo_dir: Path, seed_dir: Path) -> None:
+    import git
+
+    repo_dir.parent.mkdir(parents=True, exist_ok=True)
+    git.Repo.init(str(repo_dir), bare=True)
+    seed_repo = git.Repo.init(str(seed_dir))
+    (seed_dir / "README.md").write_text("# Seed\n", encoding="utf-8")
+    seed_repo.git.add(A=True)
+    seed_repo.index.commit("seed")
+    seed_repo.create_head("main")
+    seed_repo.create_remote("origin", str(repo_dir))
+    seed_repo.git.push("origin", "main:main")
+
+
+def test_local_repo_disabled_by_default_and_forbidden_in_production(tmp_path):
+    """Local repos fail closed when allow_local_git_repositories=False or in production, with no empty fallback."""
+    from pydantic import SecretStr
+    from app.config.settings import ProvisionedCredential, Settings
+
+    local_repo = tmp_path / "remotes" / "demo.git"
+    _seed_local_bare_repo(local_repo, tmp_path / "seed_default_off")
+
+    ws = tmp_path / "workspaces" / "ws_default_off"
+    disabled_settings = _make_git_settings(
+        tmp_path,
+        allow_local_git_repositories=False,
+        allowed_local_git_roots=[],
+    )
+    mgr = GitWorkspaceManager(task_id="t-local-off", workspace_path=ws, settings=disabled_settings)
+    with pytest.raises(GitWorkspaceError, match="disabled"):
+        mgr.initialize_workspace(str(local_repo))
+    assert not (ws / ".git").exists()
+
+    # Production settings reject local paths even if attributes are mutated
+    prod_settings = Settings(
+        app_env="production",
+        debug=False,
+        auth_secret_key=SecretStr("x" * 32),
+        api_credentials=[
+            ProvisionedCredential(
+                principal_id="svc-user",
+                secret_hash="pbkdf2_sha256$100000$AAAAAAAAAAAAAAAAAAAAAA==$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            )
+        ],
+        cors_allowed_origins=["https://app.example.com"],
+        workspaces_root=tmp_path / "workspaces",
+        database_url=f"sqlite+aiosqlite:///{tmp_path}/prod.db",
+    )
+    prod_mgr = GitWorkspaceManager(task_id="t-prod", workspace_path=ws, settings=prod_settings)
+    with pytest.raises(GitWorkspaceError, match="production"):
+        prod_mgr.initialize_workspace(str(local_repo))
+    assert not (ws / ".git").exists()
+
+
+def test_local_repo_root_containment_and_symlink_escapes(tmp_path):
+    """Local repos must reside inside allowed_local_git_roots without symlink or .git escapes."""
+    allowed_root = tmp_path / "remotes"
+    outside_repo = tmp_path / "outside" / "secret.git"
+    _seed_local_bare_repo(outside_repo, tmp_path / "seed_outside")
+
+    ws = tmp_path / "workspaces" / "ws_local_sec"
+    mgr = GitWorkspaceManager(task_id="t-local-sec", workspace_path=ws)
+
+    # 1. Outside allowed_local_git_roots -> rejected
+    with pytest.raises(GitWorkspaceError, match="outside allowed_local_git_roots"):
+        mgr.initialize_workspace(str(outside_repo))
+    assert not (ws / ".git").exists()
+
+    # 2. Symlink inside allowed root pointing outside -> rejected
+    symlink_repo = allowed_root / "escape_link"
+    symlink_repo.symlink_to(outside_repo)
+    with pytest.raises(GitWorkspaceError, match="not a symlink|outside allowed_local_git_roots"):
+        mgr.initialize_workspace(str(symlink_repo))
+
+    # 3. Working repo with symlinked .git inside allowed root -> rejected
+    bad_work_repo = allowed_root / "bad_work_repo"
+    bad_work_repo.mkdir()
+    real_git_dir = tmp_path / "outside" / "real_git"
+    real_git_dir.mkdir(parents=True)
+    (bad_work_repo / ".git").symlink_to(real_git_dir)
+    with pytest.raises(GitWorkspaceError, match="Unsafe .git entry"):
+        mgr.initialize_workspace(str(bad_work_repo))
+
+
+def test_remote_url_validation_schemes_hosts_ports_and_tokens(tmp_path, monkeypatch):
+    """Reject unsupported schemes, SCP URLs, disallowed hosts, HTTP by default, non-443/80 ports, and IP literals."""
+    ws = tmp_path / "workspaces" / "ws_remote_sec"
+    mgr = GitWorkspaceManager(task_id="t-remote-sec", workspace_path=ws)
+
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+    )
+
+    bad_urls = [
+        "file:///etc/passwd",
+        "ssh://git@github.com/org/repo.git",
+        "git://github.com/org/repo.git",
+        "git@github.com:org/repo.git",
+        "https://user:pass@github.com/org/repo.git",
+        "https://github.com/org/repo.git?token=1",
+        "https://github.com/org/repo.git#frag",
+        "https://evil.example.com/org/repo.git",
+        "http://github.com/org/repo.git",
+        "https://github.com:8443/org/repo.git",
+        "https://127.0.0.1/org/repo.git",
+        "https://[::1]/org/repo.git",
+        "-u/tmp/evil",
+    ]
+    for bad in bad_urls:
+        with pytest.raises(GitWorkspaceError):
+            mgr.initialize_workspace(bad)
+        assert not (ws / ".git").exists()
+
+    # Even when HTTP is explicitly enabled in testing, GITHUB_TOKEN must not be attached to http://
+    http_settings = _make_git_settings(tmp_path, allow_http_git_urls=True)
+    http_mgr = GitWorkspaceManager(task_id="t-http-tok", workspace_path=ws, settings=http_settings)
+    with pytest.raises(GitWorkspaceError, match="non-HTTPS"):
+        http_mgr.initialize_workspace("http://github.com/org/repo.git", token="ghp_secret")
+    assert not (ws / ".git").exists()
+
+
+@pytest.mark.parametrize(
+    "prohibited_ip",
+    [
+        ("127.0.0.1", socket.AF_INET),
+        ("10.0.0.1", socket.AF_INET),
+        ("172.16.0.1", socket.AF_INET),
+        ("192.168.1.10", socket.AF_INET),
+        ("169.254.169.254", socket.AF_INET),
+        ("224.0.0.1", socket.AF_INET),
+        ("0.0.0.0", socket.AF_INET),
+        ("::1", socket.AF_INET6),
+        ("fe80::1", socket.AF_INET6),
+        ("fc00::1", socket.AF_INET6),
+        ("::", socket.AF_INET6),
+        ("::ffff:169.254.169.254", socket.AF_INET6),
+        ("::ffff:127.0.0.1", socket.AF_INET6),
+    ],
+)
+def test_remote_url_rejects_prohibited_dns_ips(tmp_path, monkeypatch, prohibited_ip):
+    """Reject all loopback, private, link-local, multicast, reserved, unspecified, and v4-mapped IPv6 DNS results."""
+    ip_str, family = prohibited_ip
+    ws = tmp_path / "workspaces" / "ws_ssrf"
+    mgr = GitWorkspaceManager(task_id="t-ssrf", workspace_path=ws)
+
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [(family, socket.SOCK_STREAM, 6, "", (ip_str, 443))],
+    )
+    with pytest.raises(GitWorkspaceError, match="prohibited IP"):
+        mgr.initialize_workspace("https://github.com/org/repo.git")
+    assert not (ws / ".git").exists()
+
+
+def test_remote_url_rejects_mixed_safe_unsafe_dns_and_dns_failure(tmp_path, monkeypatch):
+    """Reject destination if any resolved IP is unsafe or if DNS resolution fails."""
+    ws = tmp_path / "workspaces" / "ws_dns_mixed"
+    mgr = GitWorkspaceManager(task_id="t-dns-mix", workspace_path=ws)
+
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", 443)),
+        ],
+    )
+    with pytest.raises(GitWorkspaceError, match="prohibited IP"):
+        mgr.initialize_workspace("https://github.com/org/repo.git")
+
+    def _raise_gaierror(*args, **kwargs):
+        raise socket.gaierror("Name or service not known")
+
+    monkeypatch.setattr(socket, "getaddrinfo", _raise_gaierror)
+    with pytest.raises(GitWorkspaceError, match="DNS resolution failed"):
+        mgr.initialize_workspace("https://github.com/org/repo.git")
+
+
+def test_git_ref_name_validation():
+    """Validate valid and invalid Git branch/ref names using Git's ref-format rules."""
+    from app.repository.git_manager import validate_git_ref_name
+
+    for good in ("main", "feature/jwt-auth", "agent-fix/task_123", "v1.0.0"):
+        assert validate_git_ref_name(good) == good
+
+    for bad in (
+        "",
+        "-flag",
+        "@",
+        "a..b",
+        "a@{b}",
+        "a b",
+        "a\nb",
+        "a~1",
+        "a^1",
+        "a:b",
+        "a?b",
+        "a*b",
+        "a[0]",
+        "a\\b",
+        "/main",
+        "main/",
+        "a//b",
+        ".hidden",
+        "a/.hidden",
+        "main.lock",
+        "a.lock/b",
+        "main.",
+    ):
+        with pytest.raises(GitWorkspaceError):
+            validate_git_ref_name(bad)
+
+
+def test_workspace_containment_rejects_outside_and_symlink_escapes(tmp_path):
+    """Reject workspaces outside workspaces_root or traversing symlinks."""
+    outside_ws = tmp_path / "outside_ws"
+    outside_mgr = GitWorkspaceManager(task_id="t-ws-out", workspace_path=outside_ws)
+    with pytest.raises(GitWorkspaceError, match="outside configured workspaces_root"):
+        outside_mgr.init_local_empty_repo()
+
+    ws_root = tmp_path / "workspaces"
+    escape_target = tmp_path / "escape_dir"
+    escape_target.mkdir()
+    symlink_ws = ws_root / "symlink_ws"
+    symlink_ws.symlink_to(escape_target)
+    sym_mgr = GitWorkspaceManager(task_id="t-ws-sym", workspace_path=symlink_ws)
+    with pytest.raises(GitWorkspaceError, match="symlink|outside"):
+        sym_mgr.init_local_empty_repo()
+
+
+def test_remote_clone_uses_double_dash_protocol_locks_and_no_cli_token(tmp_path, monkeypatch):
+    """Remote clone enforces --, protocol/redirect/submodule locks, and passes token via env header not CLI."""
+    import subprocess
+    import git
+
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+    )
+    monkeypatch.setenv("GIT_CONFIG_PARAMETERS", "'http.followRedirects=true'")
+    monkeypatch.setenv("HTTPS_PROXY", "http://hostile.proxy:9999")
+    monkeypatch.setenv("NO_PROXY", "*")
+
+    captured = {}
+    real_run = subprocess.run
+
+    def fake_run(cmd, env=None, **kwargs):
+        if "check-ref-format" in cmd:
+            return real_run(cmd, env=env, **kwargs)
+        if "clone" in cmd:
+            captured["cmd"] = list(cmd)
+            captured["env"] = dict(env or {})
+            dest = Path(cmd[-1])
+            dest.mkdir(parents=True, exist_ok=True)
+            real_run(["git", "init", "--initial-branch=main", str(dest)], env=env, check=True)
+            (dest / ".git" / "config").write_text(
+                '[core]\n\trepositoryformatversion = 0\n\tbare = false\n'
+                '[remote "origin"]\n\turl = https://github.com/org/repo.git\n',
+                encoding="utf-8",
+            )
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(git.Repo, "create_head", lambda self, name, force=False: type("H", (), {"name": name})())
+
+    ws = tmp_path / "workspaces" / "ws_remote_cmd"
+    mgr = GitWorkspaceManager(task_id="t-remote-cmd", workspace_path=ws)
+    mgr.initialize_workspace(
+        "https://github.com/org/repo.git",
+        base_branch="main",
+        working_branch="agent-fix/step3",
+        token="ghp_SuperSecretToken999",
+    )
+
+    cmd = captured["cmd"]
+    env = captured["env"]
+    assert "-c" in cmd
+    assert "protocol.allow=never" in cmd
+    assert "protocol.https.allow=always" in cmd
+    assert "protocol.http.allow=never" in cmd
+    assert "http.followRedirects=false" in cmd
+    assert "submodule.recurse=false" in cmd
+    assert "core.hooksPath=/dev/null" in cmd
+    assert "core.fsmonitor=false" in cmd
+    assert "init.templateDir=" in cmd
+
+    # '--' precedes source URL and destination workspace path
+    dd_idx = cmd.index("--")
+    assert cmd[dd_idx + 1] == "https://github.com/org/repo.git"
+    assert cmd[dd_idx + 2] == str(ws)
+
+    # Token must NOT appear on command line, only in GIT_CONFIG_VALUE_* env header
+    assert all("ghp_SuperSecretToken999" not in part for part in cmd)
+    assert "GIT_CONFIG_PARAMETERS" not in env
+    assert "HTTPS_PROXY" not in env
+    env_vals = [v for k, v in env.items() if k.startswith("GIT_CONFIG_VALUE_")]
+    assert any(v.startswith("Authorization: Basic ") for v in env_vals)
+
+
+def test_remote_clone_and_push_apply_egress_proxy_without_direct_fallback(tmp_path, monkeypatch):
+    """Configured git_egress_proxy_url is enforced on both clone and push and never falls back to direct."""
+    import subprocess
+
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+    )
+    monkeypatch.setenv("NO_PROXY", "github.com,*")
+
+    proxy_settings = _make_git_settings(
+        tmp_path,
+        git_egress_proxy_url="https://egress-proxy.internal:8443",
+        allow_http_git_urls=True,
+    )
+    ws = tmp_path / "workspaces" / "ws_proxy"
+    mgr = GitWorkspaceManager(task_id="t-proxy", workspace_path=ws, settings=proxy_settings)
+    mgr.init_local_empty_repo(default_branch="main")
+    (ws / "a.txt").write_text("hi\n", encoding="utf-8")
+    mgr.commit("init")
+    mgr.repo.create_remote("origin", "https://github.com/org/repo.git")
+
+    push_calls = []
+    real_run = subprocess.run
+
+    def fake_run(cmd, env=None, **kwargs):
+        if "check-ref-format" in cmd:
+            return real_run(cmd, env=env, **kwargs)
+        if "push" in cmd:
+            push_calls.append((list(cmd), dict(env or {})))
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="proxy connection refused")
+        return real_run(cmd, env=env, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    with pytest.raises(GitWorkspaceError, match="Failed to push branch"):
+        mgr.push("main", token="ghp_SecretToken")
+
+    assert len(push_calls) == 1
+    push_cmd, push_env = push_calls[0]
+    assert "http.proxy=https://egress-proxy.internal:8443" in push_cmd
+    assert "protocol.http.allow=always" in push_cmd
+    assert "http.followRedirects=false" in push_cmd
+    assert push_env["HTTPS_PROXY"] == "https://egress-proxy.internal:8443"
+    assert push_env["HTTP_PROXY"] == "https://egress-proxy.internal:8443"
+    assert push_env["NO_PROXY"] == ""
+    assert all("ghp_SecretToken" not in part for part in push_cmd)
+
+
+def test_workspace_containment_handles_symlinked_parent_and_rejects_escape(tmp_path):
+    """validate_workspace_containment supports symlinked workspaces_root parents while blocking escapes."""
+    from app.repository.git_manager import validate_workspace_containment
+
+    real_parent = tmp_path / "real_parent"
+    real_parent.mkdir()
+    sym_parent = tmp_path / "sym_parent"
+    sym_parent.symlink_to(real_parent)
+
+    ws_root = sym_parent / "workspaces"
+    ws_root.mkdir()
+    resolved_ws = (ws_root / "task-sym-parent").resolve()
+
+    assert validate_workspace_containment(resolved_ws, ws_root) == resolved_ws
+
+    # Escape symlink inside ws_root still rejected
+    outside = tmp_path / "outside_target"
+    outside.mkdir()
+    escape_link = ws_root / "escape_task"
+    escape_link.symlink_to(outside)
+    with pytest.raises(GitWorkspaceError, match="symlink|outside"):
+        validate_workspace_containment(escape_link, ws_root)
+
+    # macOS /tmp -> /private/tmp compatibility check when applicable
+    tmp_path_sys = Path("/tmp")
+    if tmp_path_sys.resolve() != tmp_path_sys:
+        mac_ws_root = tmp_path_sys / f"swe_ws_compat_{tmp_path.name}"
+        mac_ws_child = mac_ws_root.resolve() / "task-1"
+        assert validate_workspace_containment(mac_ws_child, mac_ws_root) == mac_ws_child
+
+
+def test_remote_clone_applies_egress_proxy_without_fallback_and_scrubs_basic_b64(tmp_path, monkeypatch):
+    """Remote initialize_workspace() applies egress proxy, never falls back to direct, and scrubs basic_b64."""
+    import base64
+    import subprocess
+
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+    )
+    monkeypatch.setenv("NO_PROXY", "*")
+
+    token = "ghp_CloneSecretToken777"
+    basic_b64 = base64.b64encode(f"x-access-token:{token}".encode("utf-8")).decode("ascii")
+
+    proxy_settings = _make_git_settings(
+        tmp_path,
+        git_egress_proxy_url="https://egress-proxy.internal:8443",
+    )
+    ws = tmp_path / "workspaces" / "ws_clone_proxy"
+    mgr = GitWorkspaceManager(task_id="t-clone-proxy", workspace_path=ws, settings=proxy_settings)
+
+    clone_calls = []
+    real_run = subprocess.run
+
+    def fake_run(cmd, env=None, **kwargs):
+        if "check-ref-format" in cmd:
+            return real_run(cmd, env=env, **kwargs)
+        if "clone" in cmd:
+            clone_calls.append((list(cmd), dict(env or {})))
+            return subprocess.CompletedProcess(
+                cmd,
+                1,
+                stdout="",
+                stderr=f"proxy failed; Authorization: Basic {basic_b64} and {token}",
+            )
+        return real_run(cmd, env=env, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    with pytest.raises(GitWorkspaceError) as exc_info:
+        mgr.initialize_workspace("https://github.com/org/repo.git", token=token)
+
+    err_text = str(exc_info.value)
+    assert token not in err_text
+    assert basic_b64 not in err_text
+    assert len(clone_calls) == 1
+
+    clone_cmd, clone_env = clone_calls[0]
+    assert "http.proxy=https://egress-proxy.internal:8443" in clone_cmd
+    assert clone_env["HTTPS_PROXY"] == "https://egress-proxy.internal:8443"
+    assert clone_env["HTTP_PROXY"] == "https://egress-proxy.internal:8443"
+    assert clone_env["NO_PROXY"] == ""
+    assert not (ws / ".git").exists()

@@ -2,9 +2,10 @@
 
 import asyncio
 import logging
+import shlex
 import time
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Dict, Optional, Sequence, Union
 
 from app.sandbox.base import BaseSandbox, ExecutionResult
 from app.sandbox.policies import (
@@ -27,20 +28,30 @@ class LocalSubprocessSandbox(BaseSandbox):
 
     async def run_command(
         self,
-        command: str,
+        command: Union[str, Sequence[str]],
         working_dir: Optional[str] = None,
         timeout_seconds: Optional[int] = None,
         env: Optional[Dict[str, str]] = None,
     ) -> ExecutionResult:
         """Run command in local subprocess with security policies."""
         timeout = timeout_seconds or DEFAULT_TIMEOUT_SECONDS
+        is_argv = isinstance(command, (list, tuple))
+        if is_argv and not command:
+            return ExecutionResult(
+                command="",
+                exit_code=126,
+                stdout="",
+                stderr="Empty command argument list.",
+                timed_out=False,
+            )
+        command_str = shlex.join([str(c) for c in command]) if is_argv else str(command)
 
         # 1. Validate against forbidden malicious patterns
         try:
-            validate_command_safety(command)
+            validate_command_safety(command_str)
         except ValueError as err:
             return ExecutionResult(
-                command=command,
+                command=command_str,
                 exit_code=126,  # Command cannot execute
                 stdout="",
                 stderr=str(err),
@@ -56,7 +67,7 @@ class LocalSubprocessSandbox(BaseSandbox):
                 cwd = target_cwd
             except ValueError:
                 return ExecutionResult(
-                    command=command,
+                    command=command_str,
                     exit_code=1,
                     stdout="",
                     stderr=f"Security Error: working_dir '{working_dir}' escapes workspace boundary.",
@@ -66,17 +77,26 @@ class LocalSubprocessSandbox(BaseSandbox):
         # 3. Sanitize environment variables
         safe_env = sanitize_environment(env)
 
-        # 4. Execute asynchronously with strict timeout
+        # 4. Execute asynchronously with strict timeout (preferring exec without shell for argv)
         start_time = time.perf_counter()
         timed_out = False
         try:
-            process = await asyncio.create_subprocess_shell(
-                command,
-                cwd=str(cwd),
-                env=safe_env,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
+            if is_argv:
+                process = await asyncio.create_subprocess_exec(
+                    *[str(c) for c in command],
+                    cwd=str(cwd),
+                    env=safe_env,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+            else:
+                process = await asyncio.create_subprocess_shell(
+                    command_str,
+                    cwd=str(cwd),
+                    env=safe_env,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
 
             try:
                 stdout_bytes, stderr_bytes = await asyncio.wait_for(
@@ -99,7 +119,7 @@ class LocalSubprocessSandbox(BaseSandbox):
         except Exception as e:
             logger.error(f"Execution failed: {e}")
             return ExecutionResult(
-                command=command,
+                command=command_str,
                 exit_code=1,
                 stdout="",
                 stderr=f"Subprocess invocation error: {str(e)}",
@@ -109,7 +129,7 @@ class LocalSubprocessSandbox(BaseSandbox):
         execution_time_ms = (time.perf_counter() - start_time) * 1000.0
 
         return ExecutionResult(
-            command=command,
+            command=command_str,
             exit_code=exit_code,
             stdout=truncate_output(stdout),
             stderr=truncate_output(stderr),

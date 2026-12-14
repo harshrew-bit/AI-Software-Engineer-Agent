@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import re
+import threading
 from typing import Any, Dict, List, Optional, Type, TypeVar
 from pydantic import BaseModel
 
@@ -30,6 +31,8 @@ class GeminiLLMClient(BaseLLMClient):
         model_name: Optional[str] = None,
         temperature: Optional[float] = None,
         max_tokens: Optional[int] = None,
+        timeout_seconds: Optional[float] = None,
+        max_concurrency: Optional[int] = None,
     ):
         settings = get_settings()
         self.api_key = api_key or settings.gemini_api_key
@@ -39,18 +42,116 @@ class GeminiLLMClient(BaseLLMClient):
         self.max_tokens = max_tokens or settings.llm_max_tokens
         self.max_retries = settings.gemini_max_retries
         self.retry_delay_seconds = settings.gemini_retry_delay_seconds
+        resolved_timeout = float(
+            timeout_seconds if timeout_seconds is not None else settings.llm_timeout_seconds
+        )
+        if resolved_timeout <= 0:
+            raise ValueError("timeout_seconds must be greater than 0")
+        self.timeout_seconds = resolved_timeout
+
+        resolved_concurrency = int(
+            max_concurrency if max_concurrency is not None else settings.gemini_max_concurrency
+        )
+        if resolved_concurrency <= 0:
+            raise ValueError("max_concurrency must be greater than 0")
+        self.max_concurrency = resolved_concurrency
+
         self._client = None
+        self._client_init_lock = threading.Lock()
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._semaphore: Optional[asyncio.Semaphore] = None
+        self._drained_event: Optional[asyncio.Event] = None
+        self._active_requests: int = 0
+        self._closing: bool = False
 
     def _get_client(self):
-        """Lazy client instantiation."""
+        """Lazy thread-safe client instantiation with configured HTTP timeout (ms)."""
+        if self._closing:
+            raise RuntimeError("GeminiLLMClient is closing or closed")
         if self._client is None:
-            try:
-                from google import genai
-                self._client = genai.Client(api_key=self.api_key)
-            except Exception as e:
-                logger.error(f"Failed to initialize Google GenAI client: {e}")
-                raise
+            with self._client_init_lock:
+                if self._closing:
+                    raise RuntimeError("GeminiLLMClient is closing or closed")
+                if self._client is None:
+                    try:
+                        from google import genai
+                        from google.genai import types
+
+                        timeout_ms = max(1, int(round(self.timeout_seconds * 1000)))
+                        self._client = genai.Client(
+                            api_key=self.api_key,
+                            http_options=types.HttpOptions(timeout=timeout_ms),
+                        )
+                    except Exception as e:
+                        logger.error(f"Failed to initialize Google GenAI client: {e}")
+                        raise
         return self._client
+
+    def _ensure_async_primitives(self) -> tuple[asyncio.Semaphore, asyncio.Event]:
+        """Bind concurrency semaphore and drain event to the active event loop."""
+        loop = asyncio.get_running_loop()
+        if self._semaphore is None or self._drained_event is None or self._loop is not loop:
+            self._loop = loop
+            self._semaphore = asyncio.Semaphore(self.max_concurrency)
+            self._drained_event = asyncio.Event()
+            if self._active_requests == 0:
+                self._drained_event.set()
+        return self._semaphore, self._drained_event
+
+    async def _create_interaction(self, kwargs: Dict[str, Any], *, deadline: float) -> Any:
+        """Invoke async Gemini interactions API under bounded concurrency and deadline."""
+        if self._closing:
+            raise RuntimeError("GeminiLLMClient is closing or closed")
+
+        loop = asyncio.get_running_loop()
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            raise asyncio.TimeoutError(f"Gemini operation timed out after {self.timeout_seconds}s")
+
+        client = self._get_client()
+        semaphore, drained_event = self._ensure_async_primitives()
+
+        acquired = False
+        try:
+            await asyncio.wait_for(semaphore.acquire(), timeout=remaining)
+            acquired = True
+            if self._closing:
+                raise RuntimeError("GeminiLLMClient is closing or closed")
+
+            remaining_after_wait = deadline - loop.time()
+            if remaining_after_wait <= 0:
+                raise asyncio.TimeoutError(
+                    f"Gemini operation timed out after {self.timeout_seconds}s"
+                )
+
+            self._active_requests += 1
+            drained_event.clear()
+            try:
+                return await asyncio.wait_for(
+                    client.aio.interactions.create(**kwargs, timeout=remaining_after_wait),
+                    timeout=remaining_after_wait,
+                )
+            except asyncio.CancelledError:
+                raise
+            finally:
+                self._active_requests -= 1
+                if self._active_requests == 0:
+                    drained_event.set()
+        finally:
+            if acquired:
+                semaphore.release()
+
+    async def aclose(self) -> None:
+        """Safely drain active requests and close the underlying async GenAI client."""
+        self._closing = True
+        if self._active_requests > 0 and self._drained_event is not None:
+            await self._drained_event.wait()
+        client = self._client
+        self._client = None
+        if client is not None:
+            aio = getattr(client, "aio", None)
+            if aio is not None and hasattr(aio, "aclose"):
+                await aio.aclose()
 
     def _format_tools_for_gemini(self, tools: List[ToolDefinition]) -> List[Dict[str, Any]]:
         """Convert ToolDefinitions into Gemini Interactions API function tool format."""
@@ -112,7 +213,8 @@ class GeminiLLMClient(BaseLLMClient):
         previous_interaction_id: Optional[str] = None,
     ) -> LLMResponse:
         """Generate response or function calls from Gemini with support for structured function results."""
-        client = self._get_client()
+        if self._closing:
+            raise RuntimeError("GeminiLLMClient is closing or closed")
 
         # Check if this is a tool-result follow-up turn using previous_interaction_id
         tool_messages = [msg for msg in messages if msg.role == "tool"]
@@ -164,14 +266,26 @@ class GeminiLLMClient(BaseLLMClient):
         if tools:
             kwargs["tools"] = self._format_tools_for_gemini(tools)
 
-        # Call Gemini Interactions API
-        # Call Gemini Interactions API with bounded 429 retry handling
+        # Call Gemini Interactions API asynchronously with bounded concurrency, deadline, and 429 retry handling
         interaction = None
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self.timeout_seconds
 
         for attempt in range(self.max_retries + 1):
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                raise TimeoutError(f"Gemini operation timed out after {self.timeout_seconds}s")
+
             try:
-                interaction = client.interactions.create(**kwargs)
+                interaction = await self._create_interaction(kwargs, deadline=deadline)
                 break
+
+            except asyncio.CancelledError:
+                raise
+
+            except TimeoutError:
+                logger.error("Gemini API call timed out after %.2fs", self.timeout_seconds)
+                raise
 
             except Exception as e:
                 if not self._is_rate_limit_error(e):
@@ -187,6 +301,11 @@ class GeminiLLMClient(BaseLLMClient):
                     raise
 
                 delay = self._get_retry_delay(e)
+                remaining_after = deadline - loop.time()
+                if remaining_after <= 0 or delay >= remaining_after:
+                    raise TimeoutError(
+                        f"Gemini operation timed out after {self.timeout_seconds}s during retry backoff"
+                    ) from e
 
                 logger.warning(
                     "Gemini API rate limit (429). "
@@ -247,7 +366,8 @@ class GeminiLLMClient(BaseLLMClient):
         temperature: Optional[float] = None,
     ) -> T:
         """Generate structured Pydantic output with bounded retry handling."""
-        client = self._get_client()
+        if self._closing:
+            raise RuntimeError("GeminiLLMClient is closing or closed")
 
         json_schema_prompt = (
             f"{prompt}\n\n"
@@ -264,10 +384,23 @@ class GeminiLLMClient(BaseLLMClient):
             kwargs["system_instruction"] = system_instruction
 
         last_validation_error: Optional[Exception] = None
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self.timeout_seconds
 
         for attempt in range(self.max_retries + 1):
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                raise TimeoutError(f"Gemini structured operation timed out after {self.timeout_seconds}s")
+
             try:
-                interaction = client.interactions.create(**kwargs)
+                interaction = await self._create_interaction(kwargs, deadline=deadline)
+
+            except asyncio.CancelledError:
+                raise
+
+            except TimeoutError:
+                logger.error("Gemini structured API call timed out after %.2fs", self.timeout_seconds)
+                raise
 
             except Exception as e:
                 if not self._is_rate_limit_error(e):
@@ -283,6 +416,11 @@ class GeminiLLMClient(BaseLLMClient):
                     raise
 
                 delay = self._get_retry_delay(e)
+                remaining_after = deadline - loop.time()
+                if remaining_after <= 0 or delay >= remaining_after:
+                    raise TimeoutError(
+                        f"Gemini structured operation timed out after {self.timeout_seconds}s during retry backoff"
+                    ) from e
 
                 logger.warning(
                     "Gemini structured API rate limit (429). "
@@ -323,6 +461,12 @@ class GeminiLLMClient(BaseLLMClient):
                         e,
                     )
                     raise
+
+                remaining_after = deadline - loop.time()
+                if remaining_after <= 0 or self.retry_delay_seconds >= remaining_after:
+                    raise TimeoutError(
+                        f"Gemini structured operation timed out after {self.timeout_seconds}s during validation retry"
+                    ) from e
 
                 logger.warning(
                     "Gemini returned invalid structured output. "

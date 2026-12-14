@@ -1,6 +1,7 @@
 """Task Orchestration and Execution Service."""
 
 import asyncio
+import inspect
 import json
 import logging
 import threading
@@ -11,7 +12,7 @@ from typing import Any, Dict, List, Literal, Optional, Sequence, Set
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import Settings, get_settings
-from app.database.repository import TaskRepository
+from app.database.repository import TaskRepository, validate_owner_id
 from app.database.session import get_session_factory
 from app.graph.state import GraphState
 from app.knowledge.service import KnowledgeService
@@ -27,7 +28,11 @@ from app.models.task import (
     TaskEvent,
     TaskResponse,
 )
-from app.repository.git_manager import GitWorkspaceManager
+from app.repository.git_manager import (
+    GitWorkspaceManager,
+    validate_git_ref_name,
+    validate_repository_target,
+)
 from app.services.event_bus import global_event_bus
 from app.services.workspace_service import WorkspaceService
 from app.tools.base import ToolExecutionContext
@@ -100,6 +105,10 @@ def _restore_approval_knowledge_snapshot(
     return snapshot_id.strip()
 
 
+class ServiceShuttingDownError(RuntimeError):
+    """Raised when a workflow launch or resumption is attempted during service shutdown."""
+
+
 class TaskManagerService:
     """Service managing task lifecycles, database persistence, and background LangGraph workers."""
 
@@ -118,6 +127,11 @@ class TaskManagerService:
         self._injected_knowledge_service: Optional[KnowledgeService] = knowledge_service
         self._runtime: Optional[_KnowledgeRuntime] = None
         self._approval_in_progress: Set[str] = set()
+        self._shutting_down: bool = False
+        self._shutdown_completed: bool = False
+        self._shutdown_loop: Optional[asyncio.AbstractEventLoop] = None
+        self._shutdown_task: Optional[asyncio.Task[None]] = None
+        self._llm_closed: bool = False
 
     @property
     def knowledge_service(self) -> Optional[KnowledgeService]:
@@ -213,6 +227,13 @@ class TaskManagerService:
         self, *, initialize_service: bool = False
     ) -> Optional[KnowledgeService]:
         """Bind KnowledgeService lifecycle to the current event loop and optionally initialize it."""
+        with self._runtime_guard:
+            self._shutting_down = False
+            self._shutdown_completed = False
+            self._shutdown_task = None
+            self._shutdown_loop = None
+            self._llm_closed = False
+
         rt = self._get_or_init_runtime(allow_create=True, for_shutdown=False)
         assert rt is not None
         current_loop = asyncio.get_running_loop()
@@ -330,6 +351,108 @@ class TaskManagerService:
 
         await asyncio.shield(shutdown_task)
 
+    async def _close_llm_client_once(self) -> None:
+        """Close self.llm_client at most once if it exposes an aclose() method."""
+        with self._runtime_guard:
+            if self._llm_closed:
+                return
+            self._llm_closed = True
+            llm_client = self.llm_client
+
+        if llm_client is None:
+            return
+        aclose_fn = getattr(llm_client, "aclose", None)
+        if not callable(aclose_fn):
+            return
+        result = aclose_fn()
+        if inspect.isawaitable(result):
+            await result
+
+    async def _perform_shutdown(self, *, drain_workflows: bool, drain_timeout: float) -> None:
+        """Drain or cancel active workflows (when requested), close LLM client once, and shut down KnowledgeService."""
+        if drain_workflows:
+            with self._runtime_guard:
+                active = [t for t in self._active_tasks.values() if not t.done()]
+
+            if active:
+                _, pending = await asyncio.wait(active, timeout=drain_timeout)
+                if pending:
+                    for task in pending:
+                        task.cancel()
+                    await asyncio.gather(*pending, return_exceptions=True)
+
+            llm_exc: Optional[BaseException] = None
+            try:
+                await self._close_llm_client_once()
+            except BaseException as exc:
+                llm_exc = exc
+
+            try:
+                await self.shutdown_knowledge_runtime()
+            except BaseException as ks_exc:
+                if llm_exc is not None:
+                    try:
+                        llm_exc.add_note(f"Knowledge runtime shutdown also failed: {ks_exc!r}")
+                    except Exception:
+                        pass
+                    raise llm_exc
+                raise
+
+            if llm_exc is not None:
+                raise llm_exc
+        else:
+            # Lifespan exit: drain KnowledgeService ops and LLM requests concurrently without cancelling workflow tasks.
+            results = await asyncio.gather(
+                self.shutdown_knowledge_runtime(),
+                self._close_llm_client_once(),
+                return_exceptions=True,
+            )
+            errors = [r for r in results if isinstance(r, BaseException)]
+            if errors:
+                primary = errors[0]
+                for extra in errors[1:]:
+                    try:
+                        primary.add_note(f"Additional shutdown failure: {extra!r}")
+                    except Exception:
+                        pass
+                raise primary
+
+        with self._runtime_guard:
+            self._shutdown_completed = True
+
+    async def shutdown(self, *, drain_workflows: bool = False, drain_timeout: float = 5.0) -> None:
+        """Idempotently shut down KnowledgeService and close LLM client once (optionally draining/cancelling workflows)."""
+        if drain_timeout < 0:
+            raise ValueError("drain_timeout must be non-negative")
+
+        current_loop = asyncio.get_running_loop()
+        with self._runtime_guard:
+            self._shutting_down = True
+            if self._shutdown_completed:
+                return
+            if self._shutdown_task is None or self._shutdown_loop is not current_loop or (
+                self._shutdown_task.done() and self._shutdown_task.exception() is not None
+            ):
+                if (
+                    self._shutdown_task is not None
+                    and not self._shutdown_task.done()
+                    and self._shutdown_loop is not current_loop
+                ):
+                    raise RuntimeError(
+                        "TaskManagerService.shutdown() cannot be awaited from a different event loop while active"
+                    )
+                self._shutdown_loop = current_loop
+                self._shutdown_task = current_loop.create_task(
+                    self._perform_shutdown(
+                        drain_workflows=drain_workflows,
+                        drain_timeout=drain_timeout,
+                    ),
+                    name="task-manager-service-shutdown",
+                )
+            shutdown_task = self._shutdown_task
+
+        await asyncio.shield(shutdown_task)
+
     async def _acquire_workflow_knowledge_service(self) -> Optional[KnowledgeService]:
         """Acquire shared KnowledgeService for an active workflow, without creating ephemeral instances on shutdown."""
         current_loop = asyncio.get_running_loop()
@@ -371,8 +494,24 @@ class TaskManagerService:
         self,
         request: CreateTaskRequest,
         session: AsyncSession,
+        *,
+        owner_id: str,
     ) -> TaskResponse:
         """Create task in DB, initialize workspace, and start background workflow execution."""
+        with self._runtime_guard:
+            if self._shutting_down:
+                raise ServiceShuttingDownError("TaskManagerService is shutting down")
+
+        validated_owner_id = validate_owner_id(owner_id, allow_legacy=False)
+        validate_git_ref_name(request.base_branch, kind="base_branch")
+        if request.working_branch is not None:
+            validate_git_ref_name(request.working_branch, kind="working_branch")
+        _, validated_repo_target = await asyncio.to_thread(
+            validate_repository_target,
+            request.repository_url,
+            self.settings,
+        )
+
         task_id = f"task_{uuid.uuid4().hex[:10]}"
         workspace_path = self.workspace_service.allocate_workspace(task_id)
         working_branch = request.working_branch or f"agent-fix/{task_id}"
@@ -380,7 +519,8 @@ class TaskManagerService:
         repo = TaskRepository(session)
         task_model = await repo.create_task(
             task_id=task_id,
-            repository_url=request.repository_url,
+            owner_id=validated_owner_id,
+            repository_url=validated_repo_target,
             user_instruction=request.user_instruction,
             workspace_path=str(workspace_path),
             base_branch=request.base_branch,
@@ -388,22 +528,26 @@ class TaskManagerService:
             max_retries=request.max_retries,
         )
 
-        # Spawn background LangGraph workflow
-        bg_task = asyncio.create_task(
-            self._execute_workflow(
-                task_id=task_id,
-                repository_url=request.repository_url,
-                user_instruction=request.user_instruction,
-                workspace_path=str(workspace_path),
-                base_branch=request.base_branch,
-                working_branch=working_branch,
-                max_retries=request.max_retries,
+        # Spawn background LangGraph workflow under the same guard as shutdown
+        with self._runtime_guard:
+            if self._shutting_down:
+                raise ServiceShuttingDownError("TaskManagerService is shutting down")
+            bg_task = asyncio.create_task(
+                self._execute_workflow(
+                    task_id=task_id,
+                    repository_url=validated_repo_target,
+                    user_instruction=request.user_instruction,
+                    workspace_path=str(workspace_path),
+                    base_branch=request.base_branch,
+                    working_branch=working_branch,
+                    max_retries=request.max_retries,
+                )
             )
-        )
-        self._active_tasks[task_id] = bg_task
+            self._active_tasks[task_id] = bg_task
 
         return TaskResponse(
             id=task_model.id,
+            owner_id=task_model.owner_id,
             repository_url=task_model.repository_url,
             user_instruction=task_model.user_instruction,
             status=TaskStatus(task_model.status),
@@ -635,16 +779,24 @@ class TaskManagerService:
         finally:
             self._active_tasks.pop(task_id, None)
 
-    async def get_task_summary(self, task_id: str, session: AsyncSession) -> Optional[TaskResponse]:
-        """Fetch summary model for a task."""
+    async def get_task_summary(
+        self,
+        task_id: str,
+        session: AsyncSession,
+        *,
+        owner_id: str,
+        is_admin: bool = False,
+    ) -> Optional[TaskResponse]:
+        """Fetch summary model for a task scoped by owner_id."""
         repo = TaskRepository(session)
-        task = await repo.get_task(task_id)
+        task = await repo.get_task_for_owner(task_id, owner_id, is_admin=is_admin)
         if not task:
             return None
 
         plan = AgentPlan.model_validate_json(task.plan_json) if task.plan_json else None
         return TaskResponse(
             id=task.id,
+            owner_id=task.owner_id,
             repository_url=task.repository_url,
             user_instruction=task.user_instruction,
             status=TaskStatus(task.status),
@@ -660,10 +812,22 @@ class TaskManagerService:
             error_message=task.error_message,
         )
 
-    async def get_task_detail(self, task_id: str, session: AsyncSession) -> Optional[TaskDetailResponse]:
-        """Fetch comprehensive details for a task."""
+    async def get_task_detail(
+        self,
+        task_id: str,
+        session: AsyncSession,
+        *,
+        owner_id: str,
+        is_admin: bool = False,
+    ) -> Optional[TaskDetailResponse]:
+        """Fetch comprehensive details for a task scoped by owner_id."""
         repo = TaskRepository(session)
-        task = await repo.get_task(task_id, include_relations=True)
+        task = await repo.get_task_for_owner(
+            task_id,
+            owner_id,
+            include_relations=True,
+            is_admin=is_admin,
+        )
         if not task:
             return None
 
@@ -709,6 +873,7 @@ class TaskManagerService:
 
         return TaskDetailResponse(
             id=task.id,
+            owner_id=task.owner_id,
             repository_url=task.repository_url,
             user_instruction=task.user_instruction,
             status=TaskStatus(task.status),
@@ -728,12 +893,19 @@ class TaskManagerService:
             pending_approval=pending_approvals[0] if pending_approvals else None,
         )
 
-    async def get_task_diff(self, task_id: str, session: AsyncSession) -> str:
-        """Fetch active unified git diff against base branch."""
+    async def get_task_diff(
+        self,
+        task_id: str,
+        session: AsyncSession,
+        *,
+        owner_id: str,
+        is_admin: bool = False,
+    ) -> Optional[str]:
+        """Fetch active unified git diff against base branch for an owned task, else None."""
         repo = TaskRepository(session)
-        task = await repo.get_task(task_id)
+        task = await repo.get_task_for_owner(task_id, owner_id, is_admin=is_admin)
         if not task:
-            return ""
+            return None
 
         git_manager = GitWorkspaceManager(task_id=task_id, workspace_path=Path(task.workspace_path))
         try:
@@ -748,10 +920,22 @@ class TaskManagerService:
         approved: bool,
         feedback: Optional[str],
         session: AsyncSession,
+        *,
+        owner_id: Optional[str] = None,
+        is_admin: bool = False,
     ) -> bool:
         """Resolve a human-in-the-loop approval checkpoint and resume workflow."""
+        if owner_id is not None:
+            validated_owner_id: Optional[str] = validate_owner_id(owner_id, allow_legacy=False)
+        elif is_admin:
+            validated_owner_id = None
+        else:
+            raise ValueError("owner_id is required unless is_admin=True")
+
         # 1. Prevent duplicate concurrent executions and concurrent approval resolution
         with self._runtime_guard:
+            if self._shutting_down:
+                raise ServiceShuttingDownError("TaskManagerService is shutting down")
             if task_id in self._approval_in_progress:
                 logger.warning(f"Task '{task_id}' approval resolution is already in progress.")
                 return False
@@ -763,7 +947,15 @@ class TaskManagerService:
 
         try:
             repo = TaskRepository(session)
-            task = await repo.get_task(task_id, include_relations=True)
+            if validated_owner_id is not None:
+                task = await repo.get_task_for_owner(
+                    task_id,
+                    validated_owner_id,
+                    include_relations=True,
+                    is_admin=is_admin,
+                )
+            else:
+                task = await repo.get_task(task_id, include_relations=True)
             if not task:
                 logger.warning(f"Task '{task_id}' not found for approval resolution.")
                 return False
@@ -844,13 +1036,13 @@ class TaskManagerService:
                     raw_payload = {}
 
             if approved:
-                # Execute the approved dangerous tool with bypass_approval=True
+                # Execute the approved dangerous tool with server-verified approval_id
                 logger.info(f"Executing approved tool '{approval.tool_name}' for task '{task_id}'")
                 tool_res = await tool_registry.dispatch(
                     tool_name=approval.tool_name,
                     arguments=raw_payload,
                     context=tool_context,
-                    bypass_approval=True,
+                    approved_approval_id=approval_id,
                 )
                 tool_history.append(tool_res.model_dump())
 
@@ -929,33 +1121,57 @@ class TaskManagerService:
                 "knowledge_snapshot_id": restored_snapshot_id,
             }
 
-            # 7. Launch resumed workflow in the background
-            bg_task = asyncio.create_task(
-                self._execute_workflow(
-                    task_id=task.id,
-                    repository_url=task.repository_url,
-                    user_instruction=task.user_instruction,
-                    workspace_path=task.workspace_path,
-                    base_branch=task.base_branch,
-                    working_branch=task.working_branch,
-                    max_retries=task.max_retries,
-                    is_resumption=True,
-                    initial_graph_state=initial_graph_state,
+            # 7. Launch resumed workflow in the background under the same guard as shutdown
+            with self._runtime_guard:
+                if self._shutting_down:
+                    raise ServiceShuttingDownError("TaskManagerService is shutting down")
+                bg_task = asyncio.create_task(
+                    self._execute_workflow(
+                        task_id=task.id,
+                        repository_url=task.repository_url,
+                        user_instruction=task.user_instruction,
+                        workspace_path=task.workspace_path,
+                        base_branch=task.base_branch,
+                        working_branch=task.working_branch,
+                        max_retries=task.max_retries,
+                        is_resumption=True,
+                        initial_graph_state=initial_graph_state,
+                    )
                 )
-            )
-            self._active_tasks[task_id] = bg_task
+                self._active_tasks[task_id] = bg_task
             return True
         finally:
             with self._runtime_guard:
                 self._approval_in_progress.discard(task_id)
 
-    async def cancel_task(self, task_id: str, session: AsyncSession) -> bool:
+    async def cancel_task(
+        self,
+        task_id: str,
+        session: AsyncSession,
+        *,
+        owner_id: Optional[str] = None,
+        is_admin: bool = False,
+    ) -> bool:
         """Cancel an active task."""
+        if owner_id is not None:
+            validated_owner_id: Optional[str] = validate_owner_id(owner_id, allow_legacy=False)
+        elif is_admin:
+            validated_owner_id = None
+        else:
+            raise ValueError("owner_id is required unless is_admin=True")
+
+        repo = TaskRepository(session)
+        if validated_owner_id is not None:
+            task = await repo.get_task_for_owner(task_id, validated_owner_id, is_admin=is_admin)
+        else:
+            task = await repo.get_task(task_id)
+        if not task:
+            return False
+
         bg_task = self._active_tasks.get(task_id)
         if bg_task and not bg_task.done():
             bg_task.cancel()
 
-        repo = TaskRepository(session)
         await repo.update_task_phase(
             task_id=task_id,
             phase=WorkflowPhase.FINISHED,

@@ -34,6 +34,7 @@ class ToolCategory(str, Enum):
     EXECUTION = "execution"
     GIT = "git"
     GITHUB = "github"
+    KNOWLEDGE = "knowledge"
 
 
 class ApprovalStatus(str, Enum):
@@ -41,4 +42,5 @@ class ApprovalStatus(str, Enum):
     NOT_REQUIRED = "not_required"
     PENDING = "pending"
     APPROVED = "approved"
+    CONSUMED = "consumed"
     REJECTED = "rejected"

@@ -23,6 +23,7 @@ async def test_task_repository_crud(async_db_session):
     # 1. Create task
     task = await repo.create_task(
         task_id="task-test-01",
+        owner_id="test-owner",
         repository_url="https://github.com/example/demo",
         user_instruction="Add login endpoint",
         workspace_path="/tmp/test_workspace",
@@ -62,6 +63,7 @@ async def test_tool_call_and_approval_records(async_db_session):
     repo = TaskRepository(async_db_session)
     await repo.create_task(
         task_id="task-test-02",
+        owner_id="test-owner",
         repository_url="https://github.com/example/demo",
         user_instruction="Refactor database",
         workspace_path="/tmp/test",
@@ -104,6 +106,7 @@ async def test_step_snapshot_json_serialization_and_dict_retrieval(async_db_sess
     repo = TaskRepository(async_db_session)
     await repo.create_task(
         task_id="task-step-json",
+        owner_id="test-owner",
         repository_url="https://github.com/example/demo",
         user_instruction="Persist snapshot step",
         workspace_path="/tmp/test_json",
@@ -290,6 +293,7 @@ async def test_atomic_pause_task_for_approval_commits_together_and_rolls_back_on
             setup_repo = TaskRepository(setup_sess)
             await setup_repo.create_task(
                 task_id="task-atomic",
+                owner_id="test-owner",
                 repository_url="https://github.com/example/atomic",
                 user_instruction="Atomic pause",
                 workspace_path="/tmp/atomic",
@@ -383,6 +387,7 @@ async def test_concurrent_step_index_allocation_and_deterministic_sorting(tmp_pa
         async with session_factory() as setup_sess:
             await TaskRepository(setup_sess).create_task(
                 task_id="task-conc",
+                owner_id="test-owner",
                 repository_url="https://github.com/example/conc",
                 user_instruction="Concurrent step inserts",
                 workspace_path="/tmp/conc",
@@ -439,6 +444,7 @@ async def test_pause_task_for_approval_rejects_invalid_snapshots_without_db_muta
             repo = TaskRepository(setup_sess)
             await repo.create_task(
                 task_id="task-invalid-snap",
+                owner_id="test-owner",
                 repository_url="https://github.com/example/invalid",
                 user_instruction="Reject invalid snapshots",
                 workspace_path="/tmp/invalid_snap",
@@ -558,3 +564,306 @@ async def test_pre_change_sqlite_migration_ignores_partial_unique_index(tmp_path
     with sqlite3.connect(dup_db_path) as conn:
         rows = conn.execute("SELECT id, step_index FROM task_steps ORDER BY id").fetchall()
         assert rows == [("step-legacy-1", 0), ("step-null-a", 1), ("step-null-b", 1)]
+
+
+@pytest.mark.asyncio
+async def test_tasks_owner_id_migration_fresh_and_legacy_db(tmp_path):
+    """Verify owner_id schema on fresh DB and idempotent legacy backfill migration on pre-existing DB."""
+    from app.database.session import LEGACY_TASK_OWNER_ID
+
+    # 1. Fresh DB
+    fresh_db = tmp_path / "fresh.db"
+    fresh_engine = create_async_engine(f"sqlite+aiosqlite:///{fresh_db}", echo=False)
+    try:
+        await init_db(fresh_engine)
+    finally:
+        await fresh_engine.dispose()
+
+    with sqlite3.connect(fresh_db) as conn:
+        cols = {row[1]: row for row in conn.execute("PRAGMA table_info('tasks')").fetchall()}
+        assert "owner_id" in cols
+        assert cols["owner_id"][3] == 1  # NOT NULL
+
+    # 2. Pre-existing DB without owner_id column
+    legacy_db = tmp_path / "legacy_no_owner.db"
+    with sqlite3.connect(legacy_db) as conn:
+        conn.execute(
+            """
+            CREATE TABLE tasks (
+                id VARCHAR(64) NOT NULL PRIMARY KEY,
+                repository_url VARCHAR(512) NOT NULL,
+                user_instruction TEXT NOT NULL,
+                status VARCHAR(32) NOT NULL,
+                current_phase VARCHAR(32) NOT NULL,
+                base_branch VARCHAR(128) NOT NULL,
+                working_branch VARCHAR(128) NOT NULL,
+                workspace_path VARCHAR(512) NOT NULL,
+                retry_count INTEGER NOT NULL DEFAULT 0,
+                max_retries INTEGER NOT NULL DEFAULT 5,
+                created_at DATETIME NOT NULL,
+                updated_at DATETIME NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO tasks (
+                id, repository_url, user_instruction, status, current_phase,
+                base_branch, working_branch, workspace_path, retry_count, max_retries,
+                created_at, updated_at
+            ) VALUES (
+                'task-legacy-old', 'https://github.com/example/legacy', 'Legacy task',
+                'completed', 'finished', 'main', 'agent-fix/old', '/tmp/old', 0, 5,
+                '2026-01-01T00:00:00', '2026-01-01T00:00:00'
+            )
+            """
+        )
+
+    legacy_engine = create_async_engine(f"sqlite+aiosqlite:///{legacy_db}", echo=False)
+    try:
+        await init_db(legacy_engine)
+        await init_db(legacy_engine)  # Idempotent re-run
+    finally:
+        await legacy_engine.dispose()
+
+    with sqlite3.connect(legacy_db) as conn:
+        owner_row = conn.execute(
+            "SELECT owner_id FROM tasks WHERE id = 'task-legacy-old'"
+        ).fetchone()
+        assert owner_row == (LEGACY_TASK_OWNER_ID,)
+        indexes = [row[1] for row in conn.execute("PRAGMA index_list('tasks')").fetchall()]
+        assert "ix_tasks_owner_id" in indexes
+
+
+@pytest.mark.asyncio
+async def test_task_repository_owner_scoping_and_validation(tmp_path):
+    """Verify owner_id validation, owner-scoped get/list, legacy isolation, and admin access."""
+    db_path = tmp_path / "owner_scope.db"
+    engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}", echo=False)
+    session_factory = async_sessionmaker(
+        bind=engine, class_=AsyncSession, expire_on_commit=False, autoflush=False
+    )
+
+    try:
+        await init_db(engine)
+        # Insert a legacy row directly to simulate pre-migration data
+        with sqlite3.connect(db_path) as conn:
+            conn.execute(
+                """
+                INSERT INTO tasks (
+                    id, owner_id, repository_url, user_instruction, status, current_phase,
+                    base_branch, working_branch, workspace_path, retry_count, max_retries,
+                    created_at, updated_at
+                ) VALUES (
+                    'task-legacy-row', 'legacy', 'https://github.com/example/leg', 'Legacy',
+                    'completed', 'finished', 'main', 'agent/leg', '/tmp/leg', 0, 5,
+                    '2026-01-01T00:00:00', '2026-01-01T00:00:00'
+                )
+                """
+            )
+
+        async with session_factory() as session:
+            repo = TaskRepository(session)
+            for bad_owner in ("", "   ", "legacy", "x" * 129, None):
+                with pytest.raises(ValueError):
+                    await repo.create_task(
+                        task_id="task-bad-owner",
+                        owner_id=bad_owner,  # type: ignore[arg-type]
+                        repository_url="https://github.com/example/a",
+                        user_instruction="Invalid owner",
+                        workspace_path="/tmp/a",
+                    )
+
+            await repo.create_task(
+                task_id="task-alice-1",
+                owner_id="alice",
+                repository_url="https://github.com/example/a",
+                user_instruction="Alice task",
+                workspace_path="/tmp/a1",
+            )
+            await repo.create_task(
+                task_id="task-bob-1",
+                owner_id="bob",
+                repository_url="https://github.com/example/b",
+                user_instruction="Bob task",
+                workspace_path="/tmp/b1",
+            )
+
+            alice_list = await repo.list_tasks(owner_id="alice")
+            assert [t.id for t in alice_list] == ["task-alice-1"]
+
+            bob_list = await repo.list_tasks(owner_id="bob")
+            assert [t.id for t in bob_list] == ["task-bob-1"]
+
+            # Cross-owner and legacy isolation
+            assert await repo.get_task_for_owner("task-alice-1", "alice") is not None
+            assert await repo.get_task_for_owner("task-alice-1", "bob") is None
+            assert await repo.get_task_for_owner("task-legacy-row", "alice") is None
+
+            # Admin can inspect across owners
+            admin_all = await repo.list_tasks(is_admin=True)
+            assert {t.id for t in admin_all} == {"task-alice-1", "task-bob-1", "task-legacy-row"}
+            assert await repo.get_task_for_owner("task-alice-1", "admin-user", is_admin=True) is not None
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_task_manager_service_requires_explicit_owner_or_admin(tmp_path, test_settings):
+    """TaskManagerService.resolve_approval and cancel_task reject missing/invalid owner_id unless is_admin=True."""
+    from app.llm.mock import MockLLMClient
+    from app.services.task_service import TaskManagerService
+    from app.services.workspace_service import WorkspaceService
+
+    db_path = tmp_path / "svc_owner.db"
+    engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}", echo=False)
+    session_factory = async_sessionmaker(
+        bind=engine, class_=AsyncSession, expire_on_commit=False, autoflush=False
+    )
+    svc = TaskManagerService(
+        llm_client=MockLLMClient(),
+        workspace_service=WorkspaceService(root_dir=tmp_path / "ws"),
+        settings=test_settings,
+    )
+
+    try:
+        await init_db(engine)
+        async with session_factory() as session:
+            repo = TaskRepository(session)
+            await repo.create_task(
+                task_id="task-svc-alice",
+                owner_id="alice",
+                repository_url="https://github.com/example/a",
+                user_instruction="Service ownership test",
+                workspace_path=str(tmp_path / "ws" / "task-svc-alice"),
+            )
+
+            for bad_owner in (None, "", "   ", "legacy"):
+                with pytest.raises(ValueError):
+                    await svc.resolve_approval(
+                        "task-svc-alice", "appr-1", True, None, session, owner_id=bad_owner  # type: ignore[arg-type]
+                    )
+                with pytest.raises(ValueError):
+                    await svc.cancel_task("task-svc-alice", session, owner_id=bad_owner)  # type: ignore[arg-type]
+
+            # Cross-owner denied
+            assert await svc.cancel_task("task-svc-alice", session, owner_id="bob") is False
+            assert await svc.resolve_approval(
+                "task-svc-alice", "appr-1", True, None, session, owner_id="bob"
+            ) is False
+
+            # Explicit admin can cancel
+            assert await svc.cancel_task("task-svc-alice", session, is_admin=True) is True
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_legacy_approval_without_payload_hash_fails_closed_and_migration_is_idempotent(tmp_path):
+    """Legacy approval_requests rows without payload_hash fail closed, and payload_hash migration is idempotent."""
+    from sqlalchemy import text
+    from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+    from app.database.repository import TaskRepository, canonical_payload_hash
+    from app.database.session import init_db
+
+    db_path = tmp_path / "legacy_approval.db"
+    engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}", echo=False)
+    try:
+        async with engine.begin() as conn:
+            await conn.execute(
+                text(
+                    """
+                    CREATE TABLE tasks (
+                        id VARCHAR(64) PRIMARY KEY,
+                        owner_id VARCHAR(128) NOT NULL DEFAULT 'legacy',
+                        repository_url VARCHAR(512) NOT NULL,
+                        user_instruction TEXT NOT NULL,
+                        status VARCHAR(32) NOT NULL,
+                        current_phase VARCHAR(32) NOT NULL,
+                        base_branch VARCHAR(128) NOT NULL,
+                        working_branch VARCHAR(128) NOT NULL,
+                        workspace_path VARCHAR(512) NOT NULL,
+                        commit_sha VARCHAR(64),
+                        pull_request_url VARCHAR(512),
+                        plan_json TEXT,
+                        tool_history_json TEXT,
+                        modified_files_json TEXT,
+                        test_results_json TEXT,
+                        review_summary TEXT,
+                        retry_count INTEGER NOT NULL DEFAULT 0,
+                        max_retries INTEGER NOT NULL DEFAULT 5,
+                        error_message TEXT,
+                        created_at DATETIME NOT NULL,
+                        updated_at DATETIME NOT NULL
+                    )
+                    """
+                )
+            )
+            await conn.execute(
+                text(
+                    """
+                    CREATE TABLE approval_requests (
+                        id VARCHAR(64) PRIMARY KEY,
+                        task_id VARCHAR(64) NOT NULL,
+                        action_type VARCHAR(64) NOT NULL,
+                        tool_name VARCHAR(64) NOT NULL,
+                        action_payload TEXT NOT NULL,
+                        status VARCHAR(32) NOT NULL,
+                        reviewer_feedback TEXT,
+                        requested_at DATETIME NOT NULL,
+                        resolved_at DATETIME
+                    )
+                    """
+                )
+            )
+            await conn.execute(
+                text(
+                    """
+                    INSERT INTO tasks (
+                        id, owner_id, repository_url, user_instruction, status, current_phase,
+                        base_branch, working_branch, workspace_path, retry_count, max_retries,
+                        created_at, updated_at
+                    ) VALUES (
+                        'task-legacy-appr', 'alice', 'https://github.com/example/a', 'test',
+                        'paused_for_approval', 'coding', 'main', 'agent/a', '/tmp/a', 0, 5,
+                        '2026-01-01 00:00:00', '2026-01-01 00:00:00'
+                    )
+                    """
+                )
+            )
+            await conn.execute(
+                text(
+                    """
+                    INSERT INTO approval_requests (
+                        id, task_id, action_type, tool_name, action_payload, status, requested_at
+                    ) VALUES (
+                        'appr-legacy-null', 'task-legacy-appr', 'tool_execution', 'delete_file',
+                        '{"file_path":"a.py"}', 'approved', '2026-01-01 00:00:00'
+                    )
+                    """
+                )
+            )
+
+        # Idempotent migration adds payload_hash column without breaking existing rows
+        await init_db(engine)
+        await init_db(engine)
+
+        async with engine.begin() as conn:
+            cols = {
+                str(r["name"])
+                for r in (await conn.execute(text("PRAGMA table_info('approval_requests')"))).mappings().all()
+            }
+        assert "payload_hash" in cols
+
+        sf = async_sessionmaker(bind=engine, class_=AsyncSession, expire_on_commit=False)
+        async with sf() as session:
+            repo = TaskRepository(session)
+            ok = await repo.consume_approved_request(
+                approval_id="appr-legacy-null",
+                task_id="task-legacy-appr",
+                tool_name="delete_file",
+                payload_hash=canonical_payload_hash({"file_path": "a.py"}),
+            )
+            assert ok is False
+    finally:
+        await engine.dispose()

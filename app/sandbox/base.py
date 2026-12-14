@@ -1,7 +1,7 @@
 """Base Sandbox Abstract Interface and Execution Results."""
 
 from abc import ABC, abstractmethod
-from typing import Dict, Optional
+from typing import Dict, Optional, Sequence, Union
 from pydantic import BaseModel, Field
 
 
@@ -26,12 +26,12 @@ class BaseSandbox(ABC):
     @abstractmethod
     async def run_command(
         self,
-        command: str,
+        command: Union[str, Sequence[str]],
         working_dir: Optional[str] = None,
         timeout_seconds: Optional[int] = None,
         env: Optional[Dict[str, str]] = None,
     ) -> ExecutionResult:
-        """Execute a shell command inside the sandbox."""
+        """Execute a command string or argument array inside the sandbox."""
         pass
 
     @abstractmethod

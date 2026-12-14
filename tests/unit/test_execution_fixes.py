@@ -2,11 +2,12 @@
 
 import json
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 import pytest
 import asyncio
 
 from app.agents.schemas import DebugAnalysisOutput, PlanGenerationOutput, ReviewSummaryOutput
+from app.config import get_settings
 from app.database.repository import TaskRepository
 from app.graph.builder import build_agent_graph
 from app.graph.edges import should_continue_testing
@@ -22,6 +23,33 @@ from app.sandbox.local import LocalSubprocessSandbox
 from app.services.task_service import TaskManagerService
 from app.tools.base import ToolExecutionContext
 from app.tools.registry import create_default_tool_registry
+
+
+@pytest.fixture(autouse=True)
+def _enable_dev_local_sandbox_fallback(monkeypatch, tmp_path):
+    """Explicitly opt into development-only local sandbox fallback for execution tests."""
+    workspaces_root = tmp_path / "workspaces"
+    remotes_root = tmp_path / "remotes"
+    workspaces_root.mkdir(parents=True, exist_ok=True)
+    remotes_root.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("APP_ENV", "development")
+    monkeypatch.setenv("ALLOW_LOCAL_SANDBOX_FALLBACK", "true")
+    monkeypatch.setenv("WORKSPACES_ROOT", str(workspaces_root))
+    monkeypatch.setenv("ALLOW_LOCAL_GIT_REPOSITORIES", "true")
+    monkeypatch.setenv("ALLOWED_LOCAL_GIT_ROOTS", json.dumps([str(remotes_root)]))
+    monkeypatch.setattr(
+        "app.graph.nodes.get_sandbox",
+        lambda workspace_path, settings=None: LocalSubprocessSandbox(workspace_path),
+    )
+    monkeypatch.setattr(
+        "app.services.task_service.get_sandbox",
+        lambda workspace_path, settings=None: LocalSubprocessSandbox(workspace_path),
+    )
+    get_settings.cache_clear()
+    try:
+        yield
+    finally:
+        get_settings.cache_clear()
 
 
 # --- 1. Test Gemini Tool-Calling Format & Extraction ---
@@ -59,7 +87,7 @@ async def test_gemini_initial_request_sends_normal_string_input():
     mock_interaction.output_text = "I will list the files."
     mock_interaction.steps = []
     mock_interaction.usage = None
-    mock_genai_client.interactions.create.return_value = mock_interaction
+    mock_genai_client.aio.interactions.create = AsyncMock(return_value=mock_interaction)
     client._client = mock_genai_client
 
     tools = [
@@ -73,7 +101,7 @@ async def test_gemini_initial_request_sends_normal_string_input():
         previous_interaction_id=None,
     )
 
-    kwargs = mock_genai_client.interactions.create.call_args[1]
+    kwargs = mock_genai_client.aio.interactions.create.call_args[1]
     # Initial request: string input
     assert isinstance(kwargs["input"], str)
     assert kwargs["input"] == "List all files in repo"
@@ -98,10 +126,12 @@ async def test_gemini_retries_on_429_and_succeeds(monkeypatch):
         "Error code: 429 - too_many_requests. Please retry in 0.1s."
     )
 
-    mock_genai_client.interactions.create.side_effect = [
-        rate_limit_error,
-        mock_interaction,
-    ]
+    mock_genai_client.aio.interactions.create = AsyncMock(
+        side_effect=[
+            rate_limit_error,
+            mock_interaction,
+        ]
+    )
 
     client._client = mock_genai_client
     client.max_retries = 2
@@ -118,7 +148,7 @@ async def test_gemini_retries_on_429_and_succeeds(monkeypatch):
     )
 
     assert response.content == "Success after retry"
-    assert mock_genai_client.interactions.create.call_count == 2
+    assert mock_genai_client.aio.interactions.create.call_count == 2
     sleep_mock.assert_called_once_with(0.1)
 
 @pytest.mark.asyncio
@@ -131,7 +161,7 @@ async def test_gemini_429_retries_are_bounded(monkeypatch):
         "Error code: 429 - too_many_requests. Please retry in 0.1s."
     )
 
-    mock_genai_client.interactions.create.side_effect = rate_limit_error
+    mock_genai_client.aio.interactions.create = AsyncMock(side_effect=rate_limit_error)
     client._client = mock_genai_client
     client.max_retries = 2
 
@@ -146,7 +176,7 @@ async def test_gemini_429_retries_are_bounded(monkeypatch):
         )
 
     # Initial attempt + 2 retries
-    assert mock_genai_client.interactions.create.call_count == 3
+    assert mock_genai_client.aio.interactions.create.call_count == 3
 
 @pytest.mark.asyncio
 async def test_gemini_structured_retries_on_429_and_succeeds(monkeypatch):
@@ -165,10 +195,12 @@ async def test_gemini_structured_retries_on_429_and_succeeds(monkeypatch):
         "Error code: 429 - too_many_requests. Please retry in 0.1s."
     )
 
-    mock_genai_client.interactions.create.side_effect = [
-        rate_limit_error,
-        mock_interaction,
-    ]
+    mock_genai_client.aio.interactions.create = AsyncMock(
+        side_effect=[
+            rate_limit_error,
+            mock_interaction,
+        ]
+    )
 
     client._client = mock_genai_client
     client.max_retries = 2
@@ -186,7 +218,7 @@ async def test_gemini_structured_retries_on_429_and_succeeds(monkeypatch):
     )
 
     assert response is not None
-    assert mock_genai_client.interactions.create.call_count == 2
+    assert mock_genai_client.aio.interactions.create.call_count == 2
     sleep_mock.assert_called_once_with(0.1)
 
 
@@ -200,7 +232,7 @@ async def test_gemini_structured_429_retries_are_bounded(monkeypatch):
         "Error code: 429 - too_many_requests. Please retry in 0.1s."
     )
 
-    mock_genai_client.interactions.create.side_effect = rate_limit_error
+    mock_genai_client.aio.interactions.create = AsyncMock(side_effect=rate_limit_error)
     client._client = mock_genai_client
     client.max_retries = 2
 
@@ -216,7 +248,7 @@ async def test_gemini_structured_429_retries_are_bounded(monkeypatch):
         )
 
     # Initial attempt + 2 retries
-    assert mock_genai_client.interactions.create.call_count == 3
+    assert mock_genai_client.aio.interactions.create.call_count == 3
 
 
 @pytest.mark.asyncio
@@ -229,7 +261,7 @@ async def test_gemini_tool_result_turn_sends_structured_function_result():
     mock_interaction.output_text = "Files found."
     mock_interaction.steps = []
     mock_interaction.usage = None
-    mock_genai_client.interactions.create.return_value = mock_interaction
+    mock_genai_client.aio.interactions.create = AsyncMock(return_value=mock_interaction)
     client._client = mock_genai_client
 
     tools = [
@@ -250,7 +282,7 @@ async def test_gemini_tool_result_turn_sends_structured_function_result():
         previous_interaction_id="int_001",
     )
 
-    kwargs = mock_genai_client.interactions.create.call_args[1]
+    kwargs = mock_genai_client.aio.interactions.create.call_args[1]
 
     # 17b: input is a structured list (not a plain string)
     assert isinstance(kwargs["input"], list)
@@ -287,7 +319,7 @@ async def test_gemini_multiple_function_results_in_single_turn():
     mock_interaction.output_text = "Done executing both tools."
     mock_interaction.steps = []
     mock_interaction.usage = None
-    mock_genai_client.interactions.create.return_value = mock_interaction
+    mock_genai_client.aio.interactions.create = AsyncMock(return_value=mock_interaction)
     client._client = mock_genai_client
 
     tools = [
@@ -314,7 +346,7 @@ async def test_gemini_multiple_function_results_in_single_turn():
         previous_interaction_id="int_002",
     )
 
-    kwargs = mock_genai_client.interactions.create.call_args[1]
+    kwargs = mock_genai_client.aio.interactions.create.call_args[1]
 
     assert isinstance(kwargs["input"], list)
     assert len(kwargs["input"]) == 2
@@ -343,7 +375,7 @@ async def test_gemini_regression_tool_message_must_not_become_string_when_previo
     mock_interaction.output_text = "Analysis finished."
     mock_interaction.steps = []
     mock_interaction.usage = None
-    mock_genai_client.interactions.create.return_value = mock_interaction
+    mock_genai_client.aio.interactions.create = AsyncMock(return_value=mock_interaction)
     client._client = mock_genai_client
 
     tool_msg = LLMMessage(
@@ -358,7 +390,7 @@ async def test_gemini_regression_tool_message_must_not_become_string_when_previo
         previous_interaction_id="int_prev_999",
     )
 
-    kwargs = mock_genai_client.interactions.create.call_args[1]
+    kwargs = mock_genai_client.aio.interactions.create.call_args[1]
 
     # MUST NOT be a string like "[TOOL RESULT for list_files (call_id: call_6f4e7946)]:\nNo matching files found."
     assert not isinstance(kwargs["input"], str), "input must not be converted to string on tool turns with previous_interaction_id"
@@ -386,7 +418,7 @@ async def test_gemini_generate_tool_call_extraction():
     mock_interaction.steps = [mock_step]
     mock_interaction.usage = None
 
-    mock_genai_client.interactions.create.return_value = mock_interaction
+    mock_genai_client.aio.interactions.create = AsyncMock(return_value=mock_interaction)
     client._client = mock_genai_client
 
     response = await client.generate(
@@ -401,8 +433,8 @@ async def test_gemini_generate_tool_call_extraction():
         previous_interaction_id="prev_int_001",
     )
 
-    # Verify kwargs passed to interactions.create
-    kwargs = mock_genai_client.interactions.create.call_args[1]
+    # Verify kwargs passed to aio.interactions.create
+    kwargs = mock_genai_client.aio.interactions.create.call_args[1]
     assert kwargs["previous_interaction_id"] == "prev_int_001"
     assert len(kwargs["tools"]) == 1
     assert kwargs["tools"][0]["name"] == "modify_file"
@@ -419,7 +451,7 @@ async def test_gemini_generate_tool_call_extraction():
 @pytest.mark.asyncio
 async def test_coding_node_multi_turn_agentic_tool_loop(tmp_path):
     """Verify coding_node executes tools iteratively across multiple turns."""
-    ws = tmp_path / "workspace_loop"
+    ws = tmp_path / "workspaces" / "workspace_loop"
     git_manager = GitWorkspaceManager(task_id="task-loop-1", workspace_path=ws)
     git_manager.init_local_empty_repo()
 
@@ -491,13 +523,14 @@ async def test_coding_node_multi_turn_agentic_tool_loop(tmp_path):
 @pytest.mark.asyncio
 async def test_tool_execution_database_persistence(tmp_path, async_db_session):
     """Verify tool executions are persisted into the database tool_calls table."""
-    ws = tmp_path / "workspace_db_audit"
+    ws = tmp_path / "workspaces" / "workspace_db_audit"
     git_manager = GitWorkspaceManager(task_id="task-db-audit", workspace_path=ws)
     git_manager.init_local_empty_repo()
 
     repo = TaskRepository(async_db_session)
     await repo.create_task(
         task_id="task-db-audit",
+        owner_id="test-owner",
         repository_url="https://github.com/example/audit",
         user_instruction="Create audited file",
         workspace_path=str(ws),
@@ -570,7 +603,7 @@ def test_successful_tests_proceed_to_review():
 @pytest.mark.asyncio
 async def test_workflow_fails_when_tests_never_pass(tmp_path):
     """Verify full graph terminates at testing without committing when tests consistently fail."""
-    ws = tmp_path / "workspace_failing_repo"
+    ws = tmp_path / "workspaces" / "workspace_failing_repo"
     git_manager = GitWorkspaceManager(task_id="task-failing", workspace_path=ws)
     git_manager.init_local_empty_repo()
 
@@ -682,7 +715,7 @@ async def test_terminal_gemini_quota_failure_marks_task_as_failed(tmp_path, asyn
     import git
 
     # Setup local bare repo as the remote repository
-    remote_dir = tmp_path / "remote_quota.git"
+    remote_dir = tmp_path / "remotes" / "remote_quota.git"
     remote_repo = git.Repo.init(str(remote_dir), bare=True)
 
     # Seed it with an initial commit
@@ -695,11 +728,12 @@ async def test_terminal_gemini_quota_failure_marks_task_as_failed(tmp_path, asyn
     seed_repo.create_remote("origin", str(remote_dir))
     seed_repo.git.push("origin", "main:main")
 
-    ws = tmp_path / "workspace_quota_fail"
+    ws = tmp_path / "workspaces" / "workspace_quota_fail"
 
     repo = TaskRepository(async_db_session)
     await repo.create_task(
         task_id="task-quota-fail",
+        owner_id="test-owner",
         repository_url=str(remote_dir),
         user_instruction="Implement feature",
         workspace_path=str(ws),
@@ -760,12 +794,16 @@ def test_uvicorn_reload_excludes_temp_workspaces():
 async def test_lifespan_recovers_orphaned_tasks(async_db_session, monkeypatch):
     """Verify application lifespan recovers orphaned RUNNING tasks on server startup."""
     from unittest.mock import AsyncMock
-    from app.main import lifespan, app
+    from app.main import create_app, lifespan
+
+    isolated_service = TaskManagerService(llm_client=MockLLMClient())
+    isolated_app = create_app(task_manager=isolated_service)
 
     repo = TaskRepository(async_db_session)
     # Create an orphaned task in RUNNING state
     await repo.create_task(
         task_id="task-orphaned-1",
+        owner_id="test-owner",
         repository_url="https://github.com/example/orphan",
         user_instruction="Fix issue",
         workspace_path="/tmp/orphan",
@@ -789,8 +827,8 @@ async def test_lifespan_recovers_orphaned_tasks(async_db_session, monkeypatch):
     monkeypatch.setattr("app.main.get_session_factory", lambda: MockSessionFactory())
     monkeypatch.setattr("app.main.init_db", AsyncMock())
 
-    # Run lifespan context
-    async with lifespan(app):
+    # Run lifespan context on isolated app so module-global task_service is not affected
+    async with lifespan(isolated_app):
         pass
 
     # Verify task is recovered to FAILED
@@ -807,7 +845,7 @@ async def test_approval_required_task_enters_paused_for_approval(tmp_path, async
     """Test A: When coding encounters a dangerous tool requiring approval, task pauses in PAUSED_FOR_APPROVAL."""
     import git
 
-    remote_dir = tmp_path / "remote_appr.git"
+    remote_dir = tmp_path / "remotes" / "remote_appr.git"
     git.Repo.init(str(remote_dir), bare=True)
 
     seed_dir = tmp_path / "seed_appr"
@@ -820,11 +858,12 @@ async def test_approval_required_task_enters_paused_for_approval(tmp_path, async
     seed_repo.create_remote("origin", str(remote_dir))
     seed_repo.git.push("origin", "main:main")
 
-    ws = tmp_path / "workspace_appr_pause"
+    ws = tmp_path / "workspaces" / "workspace_appr_pause"
 
     repo = TaskRepository(async_db_session)
     await repo.create_task(
         task_id="task-appr-pause",
+        owner_id="test-owner",
         repository_url=str(remote_dir),
         user_instruction="Delete old_file.py",
         workspace_path=str(ws),
@@ -890,7 +929,7 @@ async def test_approving_request_resumes_workflow_to_completion(tmp_path, async_
     """Test B: Approving the request executes dangerous tool, resumes workflow, and completes commit & PR."""
     import git
 
-    remote_dir = tmp_path / "remote_appr_resume.git"
+    remote_dir = tmp_path / "remotes" / "remote_appr_resume.git"
     git.Repo.init(str(remote_dir), bare=True)
 
     seed_dir = tmp_path / "seed_appr_resume"
@@ -903,11 +942,12 @@ async def test_approving_request_resumes_workflow_to_completion(tmp_path, async_
     seed_repo.create_remote("origin", str(remote_dir))
     seed_repo.git.push("origin", "main:main")
 
-    ws = tmp_path / "workspace_appr_resume"
+    ws = tmp_path / "workspaces" / "workspace_appr_resume"
 
     repo = TaskRepository(async_db_session)
     await repo.create_task(
         task_id="task-appr-resume",
+        owner_id="test-owner",
         repository_url=str(remote_dir),
         user_instruction="Delete to_delete.py",
         workspace_path=str(ws),
@@ -982,7 +1022,8 @@ async def test_approving_request_resumes_workflow_to_completion(tmp_path, async_
         approved=True,
         feedback="Approved for deletion",
         session=async_db_session,
-    )
+
+        owner_id="test-owner",    )
     assert resolved is True
 
     # Wait for the background resumption task to complete
@@ -1003,7 +1044,7 @@ async def test_rejecting_approval_resumes_and_terminates_cleanly(tmp_path, async
     """Test C: Rejecting approval records rejection, does not delete file, and terminates cleanly."""
     import git
 
-    remote_dir = tmp_path / "remote_appr_reject.git"
+    remote_dir = tmp_path / "remotes" / "remote_appr_reject.git"
     git.Repo.init(str(remote_dir), bare=True)
 
     seed_dir = tmp_path / "seed_appr_reject"
@@ -1016,11 +1057,12 @@ async def test_rejecting_approval_resumes_and_terminates_cleanly(tmp_path, async
     seed_repo.create_remote("origin", str(remote_dir))
     seed_repo.git.push("origin", "main:main")
 
-    ws = tmp_path / "workspace_appr_reject"
+    ws = tmp_path / "workspaces" / "workspace_appr_reject"
 
     repo = TaskRepository(async_db_session)
     await repo.create_task(
         task_id="task-appr-reject",
+        owner_id="test-owner",
         repository_url=str(remote_dir),
         user_instruction="Do not delete keep_me.py",
         workspace_path=str(ws),
@@ -1087,7 +1129,8 @@ async def test_rejecting_approval_resumes_and_terminates_cleanly(tmp_path, async
         approved=False,
         feedback="Do not delete this critical file",
         session=async_db_session,
-    )
+
+        owner_id="test-owner",    )
     assert resolved is True
 
     # Wait for resumption background worker
@@ -1107,6 +1150,7 @@ async def test_resumed_workflow_prevents_duplicate_concurrent_executions(async_d
     repo = TaskRepository(async_db_session)
     await repo.create_task(
         task_id="task-concurrent-check",
+        owner_id="test-owner",
         repository_url="https://github.com/example/concurrent",
         user_instruction="Test concurrent",
         workspace_path="/tmp/concurrent",
@@ -1128,7 +1172,8 @@ async def test_resumed_workflow_prevents_duplicate_concurrent_executions(async_d
         approved=True,
         feedback=None,
         session=async_db_session,
-    )
+
+        owner_id="test-owner",    )
     assert resolved is False
 
     dummy_task.cancel()
@@ -1139,7 +1184,7 @@ async def test_resumed_workflow_failure_marks_task_failed(tmp_path, async_db_ses
     """Test E: If resumed execution encounters an error, task becomes FAILED rather than stuck in RUNNING."""
     import git
 
-    remote_dir = tmp_path / "remote_appr_fail.git"
+    remote_dir = tmp_path / "remotes" / "remote_appr_fail.git"
     git.Repo.init(str(remote_dir), bare=True)
 
     seed_dir = tmp_path / "seed_appr_fail"
@@ -1151,11 +1196,12 @@ async def test_resumed_workflow_failure_marks_task_failed(tmp_path, async_db_ses
     seed_repo.create_remote("origin", str(remote_dir))
     seed_repo.git.push("origin", "main:main")
 
-    ws = tmp_path / "workspace_appr_fail"
+    ws = tmp_path / "workspaces" / "workspace_appr_fail"
 
     repo = TaskRepository(async_db_session)
     await repo.create_task(
         task_id="task-appr-fail",
+        owner_id="test-owner",
         repository_url=str(remote_dir),
         user_instruction="Modify target.py",
         workspace_path=str(ws),
@@ -1227,7 +1273,8 @@ async def test_resumed_workflow_failure_marks_task_failed(tmp_path, async_db_ses
         approved=True,
         feedback=None,
         session=async_db_session,
-    )
+
+        owner_id="test-owner",    )
     assert resolved is True
 
     # Wait for background resumption worker

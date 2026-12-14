@@ -34,6 +34,9 @@ class GraphState(TypedDict, total=False):
     knowledge_content_fingerprint: Optional[str]
     knowledge_okf_dir: Optional[str]
     knowledge_metadata: Optional[Dict[str, Any]]
+    knowledge_coding_refreshes_used: int
+    knowledge_enrichment_refreshes_used: int
+    knowledge_refresh_blocked: bool
 
     # Planning
     plan: Optional[Dict[str, Any]]

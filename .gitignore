@@ -53,3 +53,13 @@ htmlcov/
 # Temporary Workspaces (Cloned Repos)
 temp_workspaces/
 agent_workspaces/
+
+# Frontend dependencies
+/node_modules/
+
+# Generated knowledge exports and runtime locks
+/data/knowledge_okf/
+
+# Temporary review artifacts
+/m2f4-task4c-review.zip
+/service-diff.txt

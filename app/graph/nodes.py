@@ -2,8 +2,9 @@
 
 import asyncio
 import logging
+import shlex
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Literal, Optional, Set, Tuple
 
 from app.agents.prompts import (
     CODER_SYSTEM_PROMPT,
@@ -18,15 +19,19 @@ from app.agents.schemas import (
 )
 from app.config import get_settings
 from app.graph.state import GraphState
-from app.knowledge.service import KnowledgeService, RepositoryKnowledgeAnalysis
+from app.knowledge.service import (
+    KnowledgeService,
+    RepositoryKnowledgeAnalysis,
+    _bound_context_text,
+)
 from app.llm.base import BaseLLMClient, LLMMessage
-from app.models.enums import TaskStatus, WorkflowPhase
+from app.models.enums import TaskStatus, ToolCategory, WorkflowPhase
 from app.models.state import AgentPlan, PlanStep
 from app.models.task import TaskEvent
 from app.repository.git_manager import GitWorkspaceManager
 from app.sandbox.factory import get_sandbox
 from app.services.event_bus import global_event_bus
-from app.tools.base import ToolExecutionContext
+from app.tools.base import CodingKnowledgeState, ToolExecutionContext
 from app.tools.registry import ToolRegistry, create_default_tool_registry
 
 logger = logging.getLogger(__name__)
@@ -90,7 +95,7 @@ async def _legacy_repository_analysis(
     *,
     fallback_error: Optional[str] = None,
     cleanup_error: Optional[str] = None,
-    knowledge_enabled: bool = True,
+    knowledge_enabled: bool = False,
     reuse_reason: Optional[str] = None,
     fallback_used: Optional[bool] = None,
 ) -> GraphState:
@@ -144,6 +149,9 @@ async def _legacy_repository_analysis(
         "knowledge_snapshot_id": None,
         "knowledge_content_fingerprint": None,
         "knowledge_okf_dir": None,
+        "knowledge_coding_refreshes_used": 0,
+        "knowledge_enrichment_refreshes_used": 0,
+        "knowledge_refresh_blocked": False,
         "knowledge_metadata": {
             "enabled": knowledge_enabled,
             "reused_snapshot": False,
@@ -199,7 +207,20 @@ async def repository_analysis_node(state: GraphState, context: WorkflowContext) 
         ),
     )
 
-    knowledge_enabled = bool(getattr(context.settings, "knowledge_enabled", True))
+    knowledge_enabled = getattr(context.settings, "knowledge_enabled", False) is True
+    if not knowledge_enabled:
+        logger.info(
+            f"[{task_id}] Knowledge disabled or unconfigured; using lightweight legacy repository discovery."
+        )
+        return await _legacy_repository_analysis(
+            state,
+            context,
+            tool_context,
+            knowledge_enabled=False,
+            reuse_reason="disabled",
+            fallback_used=False,
+        )
+
     ks = context.knowledge_service
     owns_local_ks = False
     if ks is None:
@@ -285,8 +306,194 @@ async def repository_analysis_node(state: GraphState, context: WorkflowContext) 
         "knowledge_snapshot_id": meta.snapshot_id,
         "knowledge_content_fingerprint": meta.content_fingerprint,
         "knowledge_okf_dir": okf_dir_str,
+        "knowledge_coding_refreshes_used": 0,
+        "knowledge_enrichment_refreshes_used": 0,
+        "knowledge_refresh_blocked": False,
         "knowledge_metadata": _serialize_knowledge_metadata(analysis),
     }
+
+
+_READONLY_SHELL_COMMANDS: frozenset[str] = frozenset(
+    {"ls", "cat", "head", "tail", "grep", "rg", "wc", "pwd", "which", "stat", "file"}
+)
+_READONLY_GIT_SUBCOMMANDS: frozenset[str] = frozenset(
+    {"status", "diff", "log", "show", "rev-parse"}
+)
+_UNSAFE_FIND_FLAGS: frozenset[str] = frozenset(
+    {"-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls"}
+)
+_SHELL_META_SUBSTRINGS: Tuple[str, ...] = (">", "<", "|", ";", "&", "`", "$(", "\n", "\r", "\x00")
+_TARGETED_ENRICHMENT_MAX_FILES = 5
+_TARGETED_ENRICHMENT_MAX_CHARS = 2000
+
+
+def _is_readonly_shell_command(command: Any) -> bool:
+    """Return True only when command is unambiguously a single read-only inspection command."""
+    if not isinstance(command, str) or not command.strip():
+        return False
+    if any(meta in command for meta in _SHELL_META_SUBSTRINGS):
+        return False
+    try:
+        tokens = shlex.split(command)
+    except ValueError:
+        return False
+    if not tokens:
+        return False
+
+    cmd = Path(tokens[0]).name.lower()
+    args = tokens[1:]
+
+    if cmd in _READONLY_SHELL_COMMANDS:
+        return True
+    if cmd == "find":
+        return not any(tok.lower() in _UNSAFE_FIND_FLAGS for tok in args)
+    if cmd == "git":
+        if not args or args[0].lower() not in _READONLY_GIT_SUBCOMMANDS:
+            return False
+        for tok in args[1:]:
+            if tok == "--output" or tok.startswith("--output=") or tok == "-o":
+                return False
+        return True
+    return False
+
+
+def _classify_tool_workspace_effect(
+    tool_name: str,
+    arguments: Any,
+) -> Optional[Literal["mutated", "uncertain"]]:
+    """Conservatively classify whether a tool call may have altered workspace files or Git HEAD."""
+    if tool_name in ("create_file", "modify_file", "delete_file", "git_commit"):
+        return "mutated"
+    if tool_name == "run_tests":
+        return "uncertain"
+    if tool_name == "run_command":
+        cmd = arguments.get("command", "") if isinstance(arguments, dict) else ""
+        return None if _is_readonly_shell_command(cmd) else "uncertain"
+    return None
+
+
+def _resolve_active_snapshot_id(
+    settings: Any,
+    knowledge_service: Any,
+    snapshot_id: Any,
+) -> Optional[str]:
+    """Return stripped snapshot ID iff knowledge is explicitly true, service exists, and ID is valid."""
+    if getattr(settings, "knowledge_enabled", False) is not True:
+        return None
+    if knowledge_service is None:
+        return None
+    if not isinstance(snapshot_id, str) or not snapshot_id.strip():
+        return None
+    return snapshot_id.strip()
+
+
+def _select_enrichment_target_files(
+    modified_files: Any,
+    *,
+    max_files: int = _TARGETED_ENRICHMENT_MAX_FILES,
+) -> List[str]:
+    """Deterministically deduplicate and prioritize up to max_files targets (Python files first)."""
+    if not isinstance(modified_files, (list, tuple)):
+        return []
+    py_targets: List[str] = []
+    other_targets: List[str] = []
+    seen: Set[str] = set()
+    for raw in modified_files:
+        if not isinstance(raw, str):
+            continue
+        cleaned = raw.strip()
+        if not cleaned or cleaned in seen:
+            continue
+        seen.add(cleaned)
+        if cleaned.endswith((".py", ".pyi")):
+            py_targets.append(cleaned)
+        else:
+            other_targets.append(cleaned)
+    return (py_targets + other_targets)[:max_files]
+
+
+async def _gather_targeted_enrichment(
+    state: GraphState,
+    context: WorkflowContext,
+    *,
+    node_label: str,
+) -> Tuple[str, Dict[str, Any]]:
+    """Collect bounded targeted knowledge context for debugging/review nodes with budget tracking."""
+    task_id = state["task_id"]
+    snap_id = _resolve_active_snapshot_id(
+        context.settings,
+        context.knowledge_service,
+        state.get("knowledge_snapshot_id"),
+    )
+    if snap_id is None:
+        return "", {}
+
+    targets = _select_enrichment_target_files(
+        state.get("modified_files", []),
+        max_files=_TARGETED_ENRICHMENT_MAX_FILES,
+    )
+    if not targets:
+        return "", {}
+
+    used = max(0, int(state.get("knowledge_enrichment_refreshes_used") or 0))
+    raw_budget = getattr(context.settings, "knowledge_max_enrichment_refreshes", 2)
+    try:
+        max_budget = max(0, int(raw_budget))
+    except (TypeError, ValueError):
+        max_budget = 2
+    refresh_setting = bool(getattr(context.settings, "knowledge_refresh_on_stale", True))
+    allow_refresh = refresh_setting and used < max_budget
+
+    assert context.knowledge_service is not None
+    try:
+        result = await context.knowledge_service.build_targeted_retrieval_context(
+            Path(state["workspace_path"]),
+            snap_id,
+            targets,
+            max_chars=_TARGETED_ENRICHMENT_MAX_CHARS,
+            task_id=task_id,
+            refresh_on_stale=allow_refresh,
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        logger.warning(
+            "[%s] Targeted knowledge retrieval failed in %s; continuing without enrichment: %s",
+            task_id,
+            node_label,
+            exc,
+            exc_info=True,
+        )
+        return "", {}
+
+    consumed = max(0, int(getattr(result, "refreshes_consumed", 0) or 0))
+    updates: Dict[str, Any] = {
+        "knowledge_enrichment_refreshes_used": used + consumed,
+    }
+    res_snapshot_id = getattr(result, "snapshot_id", None)
+    res_fingerprint = getattr(result, "content_fingerprint", None)
+    if isinstance(res_snapshot_id, str) and res_snapshot_id.strip():
+        updates["knowledge_snapshot_id"] = res_snapshot_id.strip()
+        if isinstance(res_fingerprint, str) and res_fingerprint.strip():
+            updates["knowledge_content_fingerprint"] = res_fingerprint.strip()
+
+    if getattr(result, "error", None) or getattr(result, "freshness", None) == "stale_exhausted":
+        logger.info(
+            "[%s] Targeted knowledge enrichment note in %s (freshness=%s): %s",
+            task_id,
+            node_label,
+            getattr(result, "freshness", None),
+            getattr(result, "error", None) or "stale_exhausted",
+        )
+
+    raw_ctx = getattr(result, "context", "")
+    ctx_text = raw_ctx.strip() if isinstance(raw_ctx, str) else ""
+    if not ctx_text:
+        return "", updates
+    if len(ctx_text) > _TARGETED_ENRICHMENT_MAX_CHARS:
+        ctx_text = _bound_context_text([ctx_text], _TARGETED_ENRICHMENT_MAX_CHARS)
+
+    return f"KNOWLEDGE IMPACT CONTEXT:\n{ctx_text}\n\n", updates
 
 
 # --- Node 2: Implementation Planning ---
@@ -378,6 +585,30 @@ async def coding_node(state: GraphState, context: WorkflowContext) -> GraphState
     git_manager = GitWorkspaceManager(task_id=task_id, workspace_path=workspace_path)
     sandbox = get_sandbox(workspace_path=workspace_path)
 
+    active_snap_id = _resolve_active_snapshot_id(
+        context.settings,
+        context.knowledge_service,
+        state.get("knowledge_snapshot_id"),
+    )
+    kstate: Optional[CodingKnowledgeState] = None
+    if active_snap_id is not None:
+        raw_fp = state.get("knowledge_content_fingerprint")
+        raw_max = getattr(context.settings, "knowledge_max_coding_refreshes", 3)
+        try:
+            max_coding_refreshes = max(0, int(raw_max))
+        except (TypeError, ValueError):
+            max_coding_refreshes = 3
+        kstate = CodingKnowledgeState(
+            snapshot_id=active_snap_id,
+            content_fingerprint=(
+                raw_fp.strip() if isinstance(raw_fp, str) and raw_fp.strip() else None
+            ),
+            workspace_hint="clean",
+            coding_refreshes_used=max(0, int(state.get("knowledge_coding_refreshes_used") or 0)),
+            max_coding_refreshes=max_coding_refreshes,
+            refresh_blocked=bool(state.get("knowledge_refresh_blocked", False)),
+        )
+
     tool_context = ToolExecutionContext(
         task_id=task_id,
         workspace_path=workspace_path,
@@ -385,6 +616,9 @@ async def coding_node(state: GraphState, context: WorkflowContext) -> GraphState
         sandbox=sandbox,
         settings=context.settings,
         repository=context.repository,
+        knowledge_service=context.knowledge_service if active_snap_id is not None else None,
+        knowledge_snapshot_id=active_snap_id,
+        knowledge_state=kstate,
     )
 
     await global_event_bus.publish(
@@ -407,7 +641,12 @@ async def coding_node(state: GraphState, context: WorkflowContext) -> GraphState
     if debug_guidance:
         coder_prompt += f"DEBUGGER GUIDANCE & REQUIRED FIX:\n{debug_guidance}\n\n"
 
-    tool_defs = context.tool_registry.get_tool_definitions()
+    if active_snap_id is not None:
+        tool_defs = context.tool_registry.get_tool_definitions(
+            include_categories=list(ToolCategory)
+        )
+    else:
+        tool_defs = context.tool_registry.get_tool_definitions()
     tool_history = list(state.get("tool_history", []))
     modified_files: Set[str] = set(state.get("modified_files", []))
     pending_approval: Optional[Dict[str, Any]] = None
@@ -464,8 +703,12 @@ async def coding_node(state: GraphState, context: WorkflowContext) -> GraphState
             # Check if intercepted by safety gate
             if tool_res.requires_approval:
                 logger.warning(f"[{task_id}] Action '{tool_call.name}' paused for human approval.")
+                resolved_approval_id = (
+                    (tool_res.metadata or {}).get("approval_id")
+                    or f"appr_{task_id}_{tool_call.name}"
+                )
                 pending_approval = {
-                    "approval_id": f"appr_{task_id}_{tool_call.name}",
+                    "approval_id": resolved_approval_id,
                     "action_type": "tool_execution",
                     "tool_name": tool_call.name,
                     "action_payload": tool_call.arguments,
@@ -485,11 +728,18 @@ async def coding_node(state: GraphState, context: WorkflowContext) -> GraphState
                 )
                 break
 
-            # Track modified files
+            # Track modified files and conservative workspace mutation hints
             if tool_call.name in ("create_file", "modify_file", "delete_file"):
                 target_f = tool_call.arguments.get("file_path")
                 if target_f:
                     modified_files.add(target_f)
+
+            if kstate is not None:
+                effect = _classify_tool_workspace_effect(tool_call.name, tool_call.arguments)
+                if effect is not None:
+                    kstate.workspace_hint = effect
+                    if tool_res.success:
+                        kstate.refresh_blocked = False
 
             # Send function output or error back to the model
             if tool_res.success:
@@ -519,13 +769,25 @@ async def coding_node(state: GraphState, context: WorkflowContext) -> GraphState
     except Exception as e:
         logger.debug(f"Git status inspection note: {e}")
 
-    return {
+    result_state: GraphState = {
         **state,
         "current_phase": WorkflowPhase.CODING.value,
         "tool_history": tool_history,
         "modified_files": sorted(list(modified_files)),
         "pending_approval": pending_approval,
     }
+    if kstate is not None:
+        if isinstance(kstate.snapshot_id, str) and kstate.snapshot_id.strip():
+            result_state["knowledge_snapshot_id"] = kstate.snapshot_id.strip()
+        if (
+            isinstance(kstate.content_fingerprint, str)
+            and kstate.content_fingerprint.strip()
+        ):
+            result_state["knowledge_content_fingerprint"] = kstate.content_fingerprint.strip()
+        result_state["knowledge_coding_refreshes_used"] = int(kstate.coding_refreshes_used)
+        result_state["knowledge_refresh_blocked"] = bool(kstate.refresh_blocked)
+
+    return result_state
 
 
 # --- Node 4: Testing ---
@@ -616,9 +878,14 @@ async def debugging_node(state: GraphState, context: WorkflowContext) -> GraphSt
     latest_test = state["test_results"][-1] if state.get("test_results") else {}
     test_output = latest_test.get("output", "No test output available.")
 
+    enrichment_block, enrichment_updates = await _gather_targeted_enrichment(
+        state, context, node_label="debugging"
+    )
+
     prompt = (
         f"TEST FAILURE OUTPUT:\n{test_output}\n\n"
         f"RECENT MODIFICATIONS:\n{state.get('modified_files', [])}\n\n"
+        f"{enrichment_block}"
         f"USER GOAL:\n{state['user_instruction']}"
     )
 
@@ -651,6 +918,7 @@ async def debugging_node(state: GraphState, context: WorkflowContext) -> GraphSt
 
     return {
         **state,
+        **enrichment_updates,
         "current_phase": WorkflowPhase.DEBUGGING.value,
         "retry_count": retry_count,
         "debug_guidance": guidance,
@@ -677,9 +945,14 @@ async def review_node(state: GraphState, context: WorkflowContext) -> GraphState
 
     diff_text = git_manager.get_diff(against_branch=state.get("base_branch", "main"))
 
+    enrichment_block, enrichment_updates = await _gather_targeted_enrichment(
+        state, context, node_label="review"
+    )
+
     prompt = (
         f"USER INSTRUCTION:\n{state['user_instruction']}\n\n"
         f"MODIFIED FILES:\n{state.get('modified_files', [])}\n\n"
+        f"{enrichment_block}"
         f"GIT DIFF:\n{diff_text or '(No diff)'}"
     )
 
@@ -701,6 +974,7 @@ async def review_node(state: GraphState, context: WorkflowContext) -> GraphState
 
     return {
         **state,
+        **enrichment_updates,
         "current_phase": WorkflowPhase.REVIEW.value,
         "review_summary": review_output.summary,
         "commit_message": review_output.commit_message,

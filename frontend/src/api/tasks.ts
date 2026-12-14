@@ -2,7 +2,7 @@
  * Task API Service Functions
  */
 
-import { request, API_BASE_URL } from './client';
+import { request, API_BASE_URL, getAccessToken } from './client';
 import type {
   CreateTaskRequest,
   TaskResponse,
@@ -64,68 +64,84 @@ export async function cancelTask(taskId: string): Promise<{ task_id: string; can
 }
 
 /**
- * Connect to SSE stream for live task updates
- * Returns cleanup function to close the EventSource
+ * Connect to SSE stream for live task updates via fetch() with Bearer Authorization header.
+ * Never places JWTs in URLs or query parameters.
+ * Returns cleanup function to abort the stream.
  */
 export function subscribeToTaskEvents(
   taskId: string,
   onEvent: (event: TaskEvent) => void,
-  onError?: (err: Event) => void
+  onError?: (err: unknown) => void
 ): () => void {
-  const url = `${API_BASE_URL}/api/v1/tasks/${taskId}/events`;
-  const eventSource = new EventSource(url);
+  const url = `${API_BASE_URL}/api/v1/tasks/${encodeURIComponent(taskId)}/events`;
+  const controller = new AbortController();
 
-  eventSource.onmessage = (e) => {
-    try {
-      const data: TaskEvent = JSON.parse(e.data);
-      onEvent(data);
-    } catch (err) {
-      console.error('Error parsing SSE message:', err, e.data);
-    }
-  };
-
-  // Also listen for specific event types if server emits custom named events
-  const commonEvents = [
-    'task_started',
-    'repository_analysis',
-    'repository_analysis_completed',
-    'planning',
-    'planning_completed',
-    'coding',
-    'tool_execution',
-    'testing',
-    'testing_completed',
-    'debugging',
-    'debugging_completed',
-    'review',
-    'review_completed',
-    'commit',
-    'commit_completed',
-    'pull_request',
-    'pull_request_completed',
-    'task_completed',
-    'task_failed',
-    'paused_for_approval',
-  ];
-
-  commonEvents.forEach((eventType) => {
-    eventSource.addEventListener(eventType, (e: MessageEvent) => {
-      try {
-        const data: TaskEvent = JSON.parse(e.data);
-        onEvent(data);
-      } catch (err) {
-        console.error(`Error parsing SSE event ${eventType}:`, err);
+  const dispatchFrame = (rawFrame: string) => {
+    const dataLines: string[] = [];
+    for (const line of rawFrame.split(/\r?\n/)) {
+      if (line.startsWith('data:')) {
+        dataLines.push(line.slice(5).trimStart());
       }
-    });
-  });
-
-  eventSource.onerror = (err) => {
-    if (onError) {
-      onError(err);
+    }
+    if (dataLines.length === 0) return;
+    try {
+      const parsed: TaskEvent = JSON.parse(dataLines.join('\n'));
+      onEvent(parsed);
+    } catch (err) {
+      console.error('Error parsing SSE event:', err);
     }
   };
+
+  (async () => {
+    try {
+      const token = getAccessToken();
+      const headers: Record<string, string> = {
+        Accept: 'text/event-stream',
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      };
+      const response = await fetch(url, {
+        method: 'GET',
+        headers,
+        signal: controller.signal,
+      });
+
+      if (!response.ok || !response.body) {
+        if (onError) {
+          onError(new Error(`SSE stream failed with status ${response.status}`));
+        }
+        return;
+      }
+
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder('utf-8');
+      let buffer = '';
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const frames = buffer.split(/\r?\n\r?\n/);
+        buffer = frames.pop() ?? '';
+        for (const frame of frames) {
+          if (frame.trim()) {
+            dispatchFrame(frame);
+          }
+        }
+      }
+      if (buffer.trim()) {
+        dispatchFrame(buffer);
+      }
+    } catch (err) {
+      if ((err as { name?: string })?.name === 'AbortError') {
+        return;
+      }
+      if (onError) {
+        onError(err);
+      }
+    }
+  })();
 
   return () => {
-    eventSource.close();
+    controller.abort();
   };
 }

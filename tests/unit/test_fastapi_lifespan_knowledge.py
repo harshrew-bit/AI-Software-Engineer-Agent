@@ -3,14 +3,16 @@
 import asyncio
 import threading
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 import git
 import pytest
 from httpx import ASGITransport, AsyncClient
+from pydantic import SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app.agents.schemas import PlanGenerationOutput, ReviewSummaryOutput
+from app.api.auth import AuthenticatedPrincipal, issue_access_token
 from app.api.routes import task_service as module_task_service
 from app.database import session as db_session
 from app.database.repository import TaskRepository
@@ -23,24 +25,54 @@ from app.main import create_app
 from app.models.db_models import Base
 from app.models.state import PlanStep
 from app.models.task import CreateTaskRequest
+from app.sandbox.local import LocalSubprocessSandbox
 from app.services.task_service import TaskManagerService
 from app.services.workspace_service import WorkspaceService
 
 
+@pytest.fixture(autouse=True)
+def _mock_local_sandbox_for_lifespan_tests(monkeypatch):
+    """Use LocalSubprocessSandbox in lifespan tests when Docker is unavailable."""
+    monkeypatch.setattr(
+        "app.graph.nodes.get_sandbox",
+        lambda workspace_path, **kwargs: LocalSubprocessSandbox(workspace_path=workspace_path),
+    )
+    monkeypatch.setattr(
+        "app.services.task_service.get_sandbox",
+        lambda workspace_path, **kwargs: LocalSubprocessSandbox(workspace_path=workspace_path),
+    )
+
+
 def _isolated_settings(test_settings, tmp_path: Path, name: str = "app", *, enabled: bool = True):
     root = tmp_path / name
+    remotes_root = tmp_path / "remotes"
+    remotes_root.mkdir(parents=True, exist_ok=True)
     return test_settings.model_copy(
         update={
+            "app_env": "testing",
             "knowledge_enabled": enabled,
             "knowledge_database_url": f"sqlite+aiosqlite:///{root / 'knowledge.db'}",
             "knowledge_okf_root": root / "knowledge_okf",
             "workspaces_root": root / "workspaces",
+            "allow_local_git_repositories": True,
+            "allowed_local_git_roots": [remotes_root],
+            "auth_secret_key": SecretStr("lifespan-test-secret-0123456789abcdef0123456789abcdef"),
         }
     )
 
 
+def _auth_headers(settings, principal_id: str = "lifespan-user", is_admin: bool = False) -> Dict[str, str]:
+    token, _ = issue_access_token(
+        AuthenticatedPrincipal(principal_id=principal_id, is_admin=is_admin),
+        settings,
+    )
+    return {"Authorization": f"Bearer {token}"}
+
+
 def _init_bare_remote_and_seed(tmp_path: Path, name: str, files: Dict[str, str]) -> Path:
-    remote_dir = tmp_path / f"remote_{name}.git"
+    remotes_root = tmp_path / "remotes"
+    remotes_root.mkdir(parents=True, exist_ok=True)
+    remote_dir = remotes_root / f"remote_{name}.git"
     git.Repo.init(str(remote_dir), bare=True)
 
     seed_dir = tmp_path / f"seed_{name}"
@@ -63,16 +95,17 @@ async def _wait_for_task_status(
     target_statuses: tuple[str, ...],
     *,
     bg_tasks: List[asyncio.Task[Any]],
+    headers: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
     """Wait deterministically by yielding while checking status until terminal/target status or background exit."""
     for _ in range(500):
-        resp = await client.get(f"/api/v1/tasks/{task_id}")
+        resp = await client.get(f"/api/v1/tasks/{task_id}", headers=headers)
         assert resp.status_code == 200
         data = resp.json()
         if data["status"] in target_statuses:
             return data
         if bg_tasks and all(t.done() for t in bg_tasks):
-            resp2 = await client.get(f"/api/v1/tasks/{task_id}")
+            resp2 = await client.get(f"/api/v1/tasks/{task_id}", headers=headers)
             assert resp2.status_code == 200
             return resp2.json()
         await asyncio.sleep(0.01)
@@ -171,9 +204,9 @@ async def test_create_app_isolates_task_service_and_validates_settings_conflicts
     orig_create = svc_a.create_and_start_task
     routed_to: List[str] = []
 
-    async def _SpyCreate(req, session):
+    async def _SpyCreate(req, session, *args, **kwargs):
         routed_to.append("svc_a")
-        return await orig_create(req, session)
+        return await orig_create(req, session, *args, **kwargs)
 
     svc_a.create_and_start_task = _SpyCreate  # type: ignore[method-assign]
 
@@ -188,6 +221,7 @@ async def test_create_app_isolates_task_service_and_validates_settings_conflicts
 
     app_a.dependency_overrides[get_db_session] = _override_db
 
+    headers_a = _auth_headers(settings_a)
     async with app_a.router.lifespan_context(app_a):
         async with AsyncClient(transport=ASGITransport(app=app_a), base_url="http://test") as client:
             resp = await client.post(
@@ -197,10 +231,11 @@ async def test_create_app_isolates_task_service_and_validates_settings_conflicts
                     "user_instruction": "Verify app-scoped dependency injection",
                     "base_branch": "main",
                 },
+                headers=headers_a,
             )
             assert resp.status_code == 201
             tid = resp.json()["id"]
-            cancel_resp = await client.post(f"/api/v1/tasks/{tid}/cancel")
+            cancel_resp = await client.post(f"/api/v1/tasks/{tid}/cancel", headers=headers_a)
             assert cancel_resp.status_code == 200
             bg = svc_a._active_tasks.get(tid)
             if bg is not None:
@@ -417,6 +452,7 @@ async def test_cross_loop_rejection_occurs_before_init_db_and_orphan_recovery(
             repo = TaskRepository(s)
             await repo.create_task(
                 task_id="task-active-preserve",
+                owner_id="test-owner",
                 repository_url="https://github.com/example/preserve",
                 user_instruction="Must remain running",
                 workspace_path=str(tmp_path / "ws_preserve"),
@@ -741,6 +777,7 @@ async def test_lifespan_drains_active_knowledge_op_without_cancelling_workflow_t
 
     monkeypatch.setattr(KnowledgeService, "_verify_snapshot_freshness_unlocked", gated_verify)
     monkeypatch.setattr(KnowledgeService, "close", tracked_close)
+    monkeypatch.setattr("app.repository.git_manager.get_settings", lambda: settings)
 
     lifespan_ctx = app_inst.router.lifespan_context(app_inst)
     await lifespan_ctx.__aenter__()
@@ -754,6 +791,7 @@ async def test_lifespan_drains_active_knowledge_op_without_cancelling_workflow_t
                 max_retries=1,
             ),
             s,
+            owner_id="test-owner",
         )
         await s.commit()
 
@@ -824,10 +862,11 @@ async def test_lifespan_drains_active_knowledge_op_without_cancelling_workflow_t
 
 @pytest.mark.asyncio
 async def test_end_to_end_api_lifespan_knowledge_okf_and_approval_resume(
-    tmp_path, test_settings, isolated_task_db
+    tmp_path, test_settings, isolated_task_db, monkeypatch
 ):
     """End-to-end API workflow under lifespan builds SQLite + OKF outside workspace, pauses minimally, and resumes."""
     settings = _isolated_settings(test_settings, tmp_path, "e2e_api")
+    monkeypatch.setattr("app.repository.git_manager.get_settings", lambda: settings)
     remote_dir = _init_bare_remote_and_seed(
         tmp_path,
         "e2e_repo",
@@ -899,6 +938,7 @@ async def test_end_to_end_api_lifespan_knowledge_okf_and_approval_resume(
 
     svc._execute_workflow = _track_exec  # type: ignore[method-assign]
 
+    e2e_headers = _auth_headers(settings)
     async with app_e2e.router.lifespan_context(app_e2e):
         async with AsyncClient(transport=ASGITransport(app=app_e2e), base_url="http://test") as client:
             create_resp = await client.post(
@@ -909,16 +949,21 @@ async def test_end_to_end_api_lifespan_knowledge_okf_and_approval_resume(
                     "base_branch": "main",
                     "max_retries": 2,
                 },
+                headers=e2e_headers,
             )
             assert create_resp.status_code == 201
             task_id = create_resp.json()["id"]
 
             paused = await _wait_for_task_status(
-                client, task_id, ("paused_for_approval", "failed", "completed"), bg_tasks=observed_bg
+                client,
+                task_id,
+                ("paused_for_approval", "failed", "completed"),
+                bg_tasks=observed_bg,
+                headers=e2e_headers,
             )
             assert paused["status"] == "paused_for_approval"
 
-            detail_resp = await client.get(f"/api/v1/tasks/{task_id}/detail")
+            detail_resp = await client.get(f"/api/v1/tasks/{task_id}/detail", headers=e2e_headers)
             assert detail_resp.status_code == 200
             approval_id = detail_resp.json()["pending_approval"]["approval_id"]
 
@@ -941,12 +986,17 @@ async def test_end_to_end_api_lifespan_knowledge_okf_and_approval_resume(
                 f"/api/v1/tasks/{task_id}/approve",
                 params={"approval_id": approval_id},
                 json={"approved": True, "feedback": "Proceed"},
+                headers=e2e_headers,
             )
             assert approve_resp.status_code == 200
             assert approve_resp.json()["status"] == "approved"
 
             finished = await _wait_for_task_status(
-                client, task_id, ("completed", "failed"), bg_tasks=observed_bg
+                client,
+                task_id,
+                ("completed", "failed"),
+                bg_tasks=observed_bg,
+                headers=e2e_headers,
             )
             assert finished["status"] == "completed"
 
@@ -956,3 +1006,404 @@ async def test_end_to_end_api_lifespan_knowledge_okf_and_approval_resume(
     assert svc.knowledge_service is None
     assert svc._runtime is not None and svc._runtime.state == "closed"
     assert (settings.knowledge_okf_root.resolve() / task_id).exists()
+
+
+# ---------------------------------------------------------------------------
+# Gemini Client & TaskManagerService Shutdown Lifecycle Tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_lifespan_shutdown_closes_gemini_client_once_and_shuts_down_knowledge(
+    tmp_path, test_settings, isolated_task_db
+):
+    """Normal FastAPI lifespan exit closes GeminiLLMClient once and closes KnowledgeService."""
+    from unittest.mock import AsyncMock, MagicMock
+    from app.llm.gemini import GeminiLLMClient
+
+    settings = _isolated_settings(test_settings, tmp_path, "gemini_normal_shutdown")
+    gemini_client = GeminiLLMClient(api_key="test-key", timeout_seconds=5.0)
+    mock_genai = MagicMock()
+    mock_genai.aio.aclose = AsyncMock()
+    gemini_client._client = mock_genai
+
+    svc = TaskManagerService(
+        llm_client=gemini_client,
+        workspace_service=WorkspaceService(root_dir=settings.workspaces_root),
+        settings=settings,
+    )
+    app_inst = create_app(task_manager=svc)
+
+    async with app_inst.router.lifespan_context(app_inst):
+        await svc.acquire_knowledge_service()
+        assert svc._runtime is not None and svc._runtime.state == "active"
+
+    assert mock_genai.aio.aclose.await_count == 1
+    assert gemini_client._closing is True
+    assert svc._runtime is not None and svc._runtime.state == "closed"
+
+
+@pytest.mark.asyncio
+async def test_shutdown_drains_active_workflow_before_closing_gemini_client(
+    tmp_path, test_settings
+):
+    """Active workflow using GeminiLLMClient drains before client.aio.aclose() is invoked."""
+    from unittest.mock import AsyncMock, MagicMock
+    from app.llm.base import LLMMessage
+    from app.llm.gemini import GeminiLLMClient
+
+    settings = _isolated_settings(test_settings, tmp_path, "gemini_drain_shutdown")
+    gemini_client = GeminiLLMClient(api_key="test-key", timeout_seconds=5.0)
+    mock_genai = MagicMock()
+
+    in_flight = asyncio.Event()
+    release_flight = asyncio.Event()
+    closed = False
+
+    async def slow_create(**kwargs):
+        in_flight.set()
+        await release_flight.wait()
+        res = MagicMock()
+        res.id = "int_wf_drain"
+        res.output_text = "done"
+        res.steps = []
+        res.usage = None
+        return res
+
+    async def fake_aclose():
+        nonlocal closed
+        closed = True
+
+    mock_genai.aio.interactions.create = AsyncMock(side_effect=slow_create)
+    mock_genai.aio.aclose = AsyncMock(side_effect=fake_aclose)
+    gemini_client._client = mock_genai
+
+    svc = TaskManagerService(
+        llm_client=gemini_client,
+        workspace_service=WorkspaceService(root_dir=settings.workspaces_root),
+        settings=settings,
+    )
+
+    async def fake_workflow():
+        resp = await gemini_client.generate([LLMMessage(role="user", content="hello")])
+        assert resp.content == "done"
+
+    wf_task = asyncio.create_task(fake_workflow())
+    svc._active_tasks["task-drain-1"] = wf_task
+    await asyncio.wait_for(in_flight.wait(), timeout=1.0)
+
+    shutdown_task = asyncio.create_task(svc.shutdown(drain_workflows=True, drain_timeout=2.0))
+    await asyncio.sleep(0.03)
+    assert closed is False
+
+    release_flight.set()
+    await shutdown_task
+    assert wf_task.done() and not wf_task.cancelled()
+    assert closed is True
+    assert mock_genai.aio.aclose.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_shutdown_cancels_hung_workflow_before_closing_gemini_client(
+    tmp_path, test_settings
+):
+    """Hung workflow exceeding drain_timeout is cancelled and awaited before Gemini client closes."""
+    from unittest.mock import AsyncMock, MagicMock
+    from app.llm.gemini import GeminiLLMClient
+
+    settings = _isolated_settings(test_settings, tmp_path, "gemini_cancel_shutdown")
+    gemini_client = GeminiLLMClient(api_key="test-key", timeout_seconds=5.0)
+    mock_genai = MagicMock()
+    mock_genai.aio.aclose = AsyncMock()
+    gemini_client._client = mock_genai
+
+    svc = TaskManagerService(
+        llm_client=gemini_client,
+        workspace_service=WorkspaceService(root_dir=settings.workspaces_root),
+        settings=settings,
+    )
+
+    started = asyncio.Event()
+    cancelled = False
+
+    async def hung_workflow():
+        nonlocal cancelled
+        started.set()
+        try:
+            await asyncio.sleep(10.0)
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+
+    wf_task = asyncio.create_task(hung_workflow())
+    svc._active_tasks["task-hung-1"] = wf_task
+    await asyncio.wait_for(started.wait(), timeout=1.0)
+
+    await svc.shutdown(drain_workflows=True, drain_timeout=0.05)
+
+    assert cancelled is True
+    assert wf_task.cancelled() or wf_task.done()
+    assert mock_genai.aio.aclose.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_shutdown_idempotent_concurrent_and_blocks_new_workflows(
+    tmp_path, test_settings, isolated_task_db
+):
+    """Concurrent and repeated shutdown() calls close once and block new task/approval launches."""
+    from unittest.mock import AsyncMock, MagicMock
+    from app.llm.gemini import GeminiLLMClient
+
+    settings = _isolated_settings(test_settings, tmp_path, "gemini_concurrent_shutdown")
+    gemini_client = GeminiLLMClient(api_key="test-key", timeout_seconds=5.0)
+    mock_genai = MagicMock()
+    mock_genai.aio.aclose = AsyncMock()
+    gemini_client._client = mock_genai
+
+    svc = TaskManagerService(
+        llm_client=gemini_client,
+        workspace_service=WorkspaceService(root_dir=settings.workspaces_root),
+        settings=settings,
+    )
+    await svc.startup_knowledge_runtime(initialize_service=False)
+
+    # Concurrent + repeated shutdown calls share one operation and close once
+    await asyncio.gather(svc.shutdown(), svc.shutdown())
+    await svc.shutdown()
+    assert mock_genai.aio.aclose.await_count == 1
+
+    # New task creation and approval resumption are rejected during/after shutdown
+    async with isolated_task_db() as s:
+        with pytest.raises(RuntimeError, match="shutting down"):
+            await svc.create_and_start_task(
+                CreateTaskRequest(
+                    repository_url="https://github.com/example/repo",
+                    user_instruction="Should fail during shutdown",
+                    base_branch="main",
+                ),
+                s,
+                owner_id="test-owner",
+            )
+        with pytest.raises(RuntimeError, match="shutting down"):
+            await svc.resolve_approval(
+                task_id="task-nonexistent",
+                approval_id="appr-1",
+                approved=True,
+                feedback=None,
+                session=s,
+                owner_id="test-owner",
+            )
+
+    assert svc._active_tasks == {}
+
+
+@pytest.mark.asyncio
+async def test_shutdown_preserves_knowledge_cleanup_on_llm_error_and_supports_mock_providers(
+    tmp_path, test_settings
+):
+    """Knowledge shutdown still runs if LLM aclose raises, and mock/sync providers close safely."""
+    from unittest.mock import MagicMock
+    from app.llm.mock import MockLLMClient
+
+    # 1. MockLLMClient (no aclose) and MagicMock (non-awaitable aclose) succeed cleanly
+    for label, client in [
+        ("mock_llm", MockLLMClient()),
+        ("magic_mock", MagicMock()),
+    ]:
+        settings = _isolated_settings(test_settings, tmp_path, label)
+        svc = TaskManagerService(
+            llm_client=client,
+            workspace_service=WorkspaceService(root_dir=settings.workspaces_root),
+            settings=settings,
+        )
+        await svc.startup_knowledge_runtime(initialize_service=False)
+        await svc.shutdown()
+        assert svc._runtime is not None and svc._runtime.state == "closed"
+
+    # 2. Failing LLM aclose still runs shutdown_knowledge_runtime() and preserves exception
+    class FailingLLM:
+        async def aclose(self):
+            raise RuntimeError("llm close boom")
+
+    settings_err = _isolated_settings(test_settings, tmp_path, "failing_llm")
+    svc_err = TaskManagerService(
+        llm_client=FailingLLM(),  # type: ignore[arg-type]
+        workspace_service=WorkspaceService(root_dir=settings_err.workspaces_root),
+        settings=settings_err,
+    )
+    await svc_err.startup_knowledge_runtime(initialize_service=False)
+    with pytest.raises(RuntimeError, match="llm close boom"):
+        await svc_err.shutdown()
+    assert svc_err._runtime is not None and svc_err._runtime.state == "closed"
+
+
+@pytest.mark.asyncio
+async def test_shutdown_caller_cancellation_preserves_shared_shutdown_and_closes_once(
+    tmp_path, test_settings
+):
+    """Cancelling a caller awaiting svc.shutdown() does not abort the shared shutdown task."""
+    from unittest.mock import AsyncMock, MagicMock
+    from app.llm.gemini import GeminiLLMClient
+
+    settings = _isolated_settings(test_settings, tmp_path, "gemini_caller_cancel")
+    gemini_client = GeminiLLMClient(api_key="test-key", timeout_seconds=5.0)
+    mock_genai = MagicMock()
+
+    aclose_entered = asyncio.Event()
+    release_aclose = asyncio.Event()
+
+    async def gated_aclose():
+        aclose_entered.set()
+        await release_aclose.wait()
+
+    mock_genai.aio.aclose = AsyncMock(side_effect=gated_aclose)
+    gemini_client._client = mock_genai
+
+    svc = TaskManagerService(
+        llm_client=gemini_client,
+        workspace_service=WorkspaceService(root_dir=settings.workspaces_root),
+        settings=settings,
+    )
+    await svc.startup_knowledge_runtime(initialize_service=False)
+    ks = await svc.acquire_knowledge_service()
+    assert ks is not None
+
+    caller_task = asyncio.create_task(svc.shutdown())
+    await asyncio.wait_for(aclose_entered.wait(), timeout=1.0)
+
+    # Cancel the caller while shutdown is in progress
+    caller_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await caller_task
+
+    # Unblock underlying close and await the shared shutdown task
+    release_aclose.set()
+    shared_task = svc._shutdown_task
+    assert shared_task is not None
+    await asyncio.wait_for(shared_task, timeout=2.0)
+
+    # Subsequent shutdown call is a clean no-op; resources closed once
+    await svc.shutdown()
+    assert mock_genai.aio.aclose.await_count == 1
+    assert ks._closed is True
+    assert svc._runtime is not None and svc._runtime.state == "closed"
+
+
+@pytest.mark.asyncio
+async def test_workflow_registration_race_during_shutdown_prevents_task_launch(
+    tmp_path, test_settings, isolated_task_db, monkeypatch
+):
+    """If shutdown() starts while create_and_start_task() awaits DB creation, no workflow task is registered."""
+    from unittest.mock import AsyncMock, MagicMock
+    from app.llm.gemini import GeminiLLMClient
+    from app.services.task_service import ServiceShuttingDownError
+
+    settings = _isolated_settings(test_settings, tmp_path, "gemini_reg_race")
+    gemini_client = GeminiLLMClient(api_key="test-key", timeout_seconds=5.0)
+    mock_genai = MagicMock()
+    mock_genai.aio.aclose = AsyncMock()
+    gemini_client._client = mock_genai
+
+    svc = TaskManagerService(
+        llm_client=gemini_client,
+        workspace_service=WorkspaceService(root_dir=settings.workspaces_root),
+        settings=settings,
+    )
+    await svc.startup_knowledge_runtime(initialize_service=False)
+
+    entered_create = asyncio.Event()
+    release_create = asyncio.Event()
+    orig_create_task = TaskRepository.create_task
+
+    async def gated_create_task(self, *args, **kwargs):
+        entered_create.set()
+        await release_create.wait()
+        return await orig_create_task(self, *args, **kwargs)
+
+    monkeypatch.setattr(TaskRepository, "create_task", gated_create_task)
+
+    workflow_started = False
+
+    async def spy_execute(*args, **kwargs):
+        nonlocal workflow_started
+        workflow_started = True
+
+    svc._execute_workflow = spy_execute  # type: ignore[method-assign]
+
+    async with isolated_task_db() as s:
+        create_coro_task = asyncio.create_task(
+            svc.create_and_start_task(
+                CreateTaskRequest(
+                    repository_url="https://github.com/example/repo",
+                    user_instruction="Race test",
+                    base_branch="main",
+                ),
+                s,
+                owner_id="test-owner",
+            )
+        )
+        await asyncio.wait_for(entered_create.wait(), timeout=1.0)
+
+        # Start shutdown concurrently while create_and_start_task is awaiting DB creation
+        shutdown_task = asyncio.create_task(svc.shutdown())
+        await asyncio.sleep(0.01)
+
+        release_create.set()
+        with pytest.raises(ServiceShuttingDownError, match="shutting down"):
+            await create_coro_task
+
+        await shutdown_task
+
+    assert svc._active_tasks == {}
+    assert workflow_started is False
+    assert mock_genai.aio.aclose.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_api_create_task_and_approve_return_503_during_shutdown(
+    tmp_path, test_settings, isolated_task_db
+):
+    """POST /api/v1/tasks and POST /api/v1/tasks/{id}/approve return HTTP 503 with Retry-After: 5 during shutdown."""
+    from app.llm.mock import MockLLMClient
+
+    settings = _isolated_settings(test_settings, tmp_path, "api_503_shutdown")
+    svc = TaskManagerService(
+        llm_client=MockLLMClient(),
+        workspace_service=WorkspaceService(root_dir=settings.workspaces_root),
+        settings=settings,
+    )
+    app_503 = create_app(task_manager=svc)
+
+    async def _override_db():
+        async with isolated_task_db() as s:
+            yield s
+
+    app_503.dependency_overrides[get_db_session] = _override_db
+    headers = _auth_headers(settings)
+
+    async with app_503.router.lifespan_context(app_503):
+        await svc.shutdown()
+
+        async with AsyncClient(transport=ASGITransport(app=app_503), base_url="http://test") as client:
+            create_resp = await client.post(
+                "/api/v1/tasks",
+                json={
+                    "repository_url": "https://github.com/example/repo",
+                    "user_instruction": "Should return 503",
+                    "base_branch": "main",
+                },
+                headers=headers,
+            )
+            assert create_resp.status_code == 503
+            assert create_resp.headers.get("retry-after") == "5"
+            assert create_resp.json()["detail"] == "Service is shutting down. Please try again later."
+
+            approve_resp = await client.post(
+                "/api/v1/tasks/task_any/approve",
+                params={"approval_id": "appr_any"},
+                json={"approved": True, "feedback": "Proceed"},
+                headers=headers,
+            )
+            assert approve_resp.status_code == 503
+            assert approve_resp.headers.get("retry-after") == "5"
+            assert approve_resp.json()["detail"] == "Service is shutting down. Please try again later."

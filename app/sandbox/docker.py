@@ -2,9 +2,12 @@
 
 import asyncio
 import logging
+import os
+import shlex
+import stat
 import time
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Dict, Optional, Sequence, Union
 
 from app.config import get_settings
 from app.sandbox.base import BaseSandbox, ExecutionResult
@@ -55,19 +58,36 @@ class DockerSandbox(BaseSandbox):
             except Exception:
                 self.container_id = None
 
-        # Create new ephemeral container with dropped capabilities and isolated volume
+        # Create new ephemeral container with dropped capabilities and isolated volume.
+        # If .git exists as a real directory, mount it read-only at /workspace/.git.
+        volumes = {
+            str(self.workspace_path): {
+                "bind": "/workspace",
+                "mode": "rw",
+            }
+        }
+        git_dir = self.workspace_path / ".git"
+        try:
+            git_st = os.lstat(git_dir)
+        except FileNotFoundError:
+            git_st = None
+        if git_st is not None:
+            if stat.S_ISLNK(git_st.st_mode) or not stat.S_ISDIR(git_st.st_mode):
+                raise ValueError(
+                    f"Unsafe .git entry in workspace '{self.workspace_path}': must be a real directory"
+                )
+            volumes[str(git_dir.resolve())] = {
+                "bind": "/workspace/.git",
+                "mode": "ro",
+            }
+
         nano_cpus = int(self.cpu_limit * 1e9)
         container = client.containers.run(
             image=self.image_name,
             command="tail -f /dev/null",  # Keep container alive
             detach=True,
             working_dir="/workspace",
-            volumes={
-                str(self.workspace_path): {
-                    "bind": "/workspace",
-                    "mode": "rw",
-                }
-            },
+            volumes=volumes,
             mem_limit=self.memory_limit,
             nano_cpus=nano_cpus,
             cap_drop=["ALL"],
@@ -80,20 +100,30 @@ class DockerSandbox(BaseSandbox):
 
     async def run_command(
         self,
-        command: str,
+        command: Union[str, Sequence[str]],
         working_dir: Optional[str] = None,
         timeout_seconds: Optional[int] = None,
         env: Optional[Dict[str, str]] = None,
     ) -> ExecutionResult:
         """Execute command inside the Docker container with timeout and policy checks."""
         timeout = timeout_seconds or DEFAULT_TIMEOUT_SECONDS
+        is_argv = isinstance(command, (list, tuple))
+        if is_argv and not command:
+            return ExecutionResult(
+                command="",
+                exit_code=126,
+                stdout="",
+                stderr="Empty command argument list.",
+                timed_out=False,
+            )
+        command_str = shlex.join([str(c) for c in command]) if is_argv else str(command)
 
         # Validate command against dangerous host/kernel attacks
         try:
-            validate_command_safety(command)
+            validate_command_safety(command_str)
         except ValueError as err:
             return ExecutionResult(
-                command=command,
+                command=command_str,
                 exit_code=126,
                 stdout="",
                 stderr=str(err),
@@ -110,10 +140,12 @@ class DockerSandbox(BaseSandbox):
             client = self._get_docker_client()
             container = client.containers.get(container_id)
 
-            # Exec run
+            # Exec run (preferring direct argv exec without /bin/sh -c for argv commands)
+            exec_cmd = [str(c) for c in command] if is_argv else ["/bin/sh", "-c", command_str]
+
             def _exec():
                 return container.exec_run(
-                    cmd=["/bin/sh", "-c", command],
+                    cmd=exec_cmd,
                     workdir=workdir,
                     environment=safe_env,
                     demux=True,
@@ -139,7 +171,7 @@ class DockerSandbox(BaseSandbox):
         except Exception as e:
             logger.error(f"Docker sandbox execution error: {e}")
             return ExecutionResult(
-                command=command,
+                command=command_str,
                 exit_code=1,
                 stdout="",
                 stderr=f"Docker sandbox error: {str(e)}",
@@ -149,7 +181,7 @@ class DockerSandbox(BaseSandbox):
         execution_time_ms = (time.perf_counter() - start_time) * 1000.0
 
         return ExecutionResult(
-            command=command,
+            command=command_str,
             exit_code=exit_code,
             stdout=truncate_output(stdout),
             stderr=truncate_output(stderr),
