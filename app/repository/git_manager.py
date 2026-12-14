@@ -1,14 +1,18 @@
 """Git Workspace Manager for isolated repository operations."""
 
+import asyncio
 import base64
 import ipaddress
 import logging
 import os
 import re
 import shutil
+import signal
 import socket
 import stat
 import subprocess
+import threading
+import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import urlsplit
@@ -27,6 +31,8 @@ class GitWorkspaceError(Exception):
 
 
 _MAX_GIT_CONFIG_BYTES = 262_144
+DEFAULT_GIT_LOCAL_TIMEOUT_SECONDS = 30.0
+DEFAULT_GIT_REMOTE_TIMEOUT_SECONDS = 120.0
 _SAFE_GIT_CONFIG_ARGS: Tuple[str, ...] = (
     "-c", "core.hooksPath=/dev/null",
     "-c", "core.fsmonitor=false",
@@ -660,6 +666,106 @@ def _build_remote_git_security(
     return tuple(cli_args), extra_env
 
 
+async def _terminate_git_process_tree(
+    process: asyncio.subprocess.Process,
+    *,
+    grace_seconds: float = 0.5,
+) -> None:
+    """Terminate an async git subprocess and its owned POSIX process group, then reap it."""
+    if process.returncode is not None:
+        return
+
+    pid = getattr(process, "pid", None)
+    owned_pgid: Optional[int] = None
+    if os.name == "posix" and hasattr(os, "killpg") and isinstance(pid, int) and pid > 0:
+        try:
+            pgid = os.getpgid(pid)
+            if pgid == pid:
+                owned_pgid = pgid
+        except (ProcessLookupError, PermissionError, OSError):
+            owned_pgid = None
+
+    def _signal_pg_or_process(sig: int) -> None:
+        if owned_pgid is not None:
+            try:
+                os.killpg(owned_pgid, sig)
+                return
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+        if process.returncode is not None:
+            return
+        try:
+            if sig == signal.SIGTERM:
+                process.terminate()
+            else:
+                process.kill()
+        except ProcessLookupError:
+            pass
+
+    try:
+        _signal_pg_or_process(signal.SIGTERM)
+        try:
+            await asyncio.wait_for(process.wait(), timeout=grace_seconds)
+        except asyncio.TimeoutError:
+            pass
+
+        if owned_pgid is not None:
+            try:
+                os.killpg(owned_pgid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+        elif process.returncode is None:
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
+
+        if process.returncode is None:
+            try:
+                await asyncio.wait_for(process.wait(), timeout=2.0)
+            except asyncio.TimeoutError:
+                logger.warning("Timed out waiting for killed git process %s to exit", pid)
+    except Exception as kill_err:
+        logger.warning(f"Error terminating git process tree: {kill_err}")
+
+
+async def _run_async_git_subprocess(
+    cmd: List[str],
+    *,
+    env: Dict[str, str],
+    cwd: Optional[str] = None,
+    timeout_seconds: float = DEFAULT_GIT_LOCAL_TIMEOUT_SECONDS,
+) -> Tuple[str, str, int]:
+    """Run a git subprocess asynchronously with bounded timeout and cancellation process-group cleanup."""
+    kwargs: Dict[str, Any] = {
+        "env": env,
+        "stdout": asyncio.subprocess.PIPE,
+        "stderr": asyncio.subprocess.PIPE,
+    }
+    if cwd is not None:
+        kwargs["cwd"] = cwd
+    if os.name == "posix":
+        kwargs["start_new_session"] = True
+
+    process = await asyncio.create_subprocess_exec(*cmd, **kwargs)
+    try:
+        stdout_b, stderr_b = await asyncio.wait_for(
+            process.communicate(),
+            timeout=float(timeout_seconds),
+        )
+        return (
+            stdout_b.decode("utf-8", errors="replace"),
+            stderr_b.decode("utf-8", errors="replace"),
+            int(process.returncode or 0),
+        )
+    except asyncio.CancelledError:
+        await _terminate_git_process_tree(process)
+        raise
+    except asyncio.TimeoutError as exc:
+        await _terminate_git_process_tree(process)
+        raise subprocess.TimeoutExpired(cmd=cmd, timeout=timeout_seconds) from exc
+
+
 class GitWorkspaceManager:
     """Manages cloning, branch isolation, diffing, and committing for an engineering task."""
 
@@ -675,6 +781,8 @@ class GitWorkspaceManager:
         self._repo: Optional[Repo] = None
         self._expected_repository_url: Optional[str] = None
         self._expected_is_local: Optional[bool] = None
+        self._active_init_id: Optional[str] = None
+        self._state_lock = threading.RLock()
 
     @staticmethod
     def _get_authenticated_url(url: str, token: Optional[str] = None) -> str:
@@ -701,11 +809,12 @@ class GitWorkspaceManager:
 
     def _apply_safe_git_env(self, repo: Repo, *, pin_repo_paths: bool = True) -> None:
         """Replace GitPython's subprocess environment with a strictly controlled environment."""
-        clear_env = {k: None for k in list(repo.git._environment.keys())}
-        repo.git.update_environment(**clear_env)
-        repo.git.update_environment(
-            **_build_safe_git_env(self.workspace_path, pin_repo_paths=pin_repo_paths)
-        )
+        with self._state_lock:
+            clear_env = {k: None for k in list(repo.git._environment.keys())}
+            repo.git.update_environment(**clear_env)
+            repo.git.update_environment(
+                **_build_safe_git_env(self.workspace_path, pin_repo_paths=pin_repo_paths)
+            )
 
     def _run_safe_git(
         self,
@@ -713,45 +822,49 @@ class GitWorkspaceManager:
         *args: str,
         extra_env: Optional[Dict[str, str]] = None,
         extra_config_args: Tuple[str, ...] = (),
+        timeout_seconds: float = DEFAULT_GIT_LOCAL_TIMEOUT_SECONDS,
     ) -> str:
         """Validate workspace containment and .git/config, then run git in a controlled env."""
-        validate_workspace_containment(self.workspace_path, self.settings.workspaces_root)
-        _assert_safe_repo_git_config(self.workspace_path)
-        self._apply_safe_git_env(repo, pin_repo_paths=True)
-        safe_env = _build_safe_git_env(self.workspace_path, pin_repo_paths=True)
-        if extra_env:
-            safe_env.update(extra_env)
-        cmd = ["git", *_SAFE_GIT_CONFIG_ARGS, *extra_config_args, *args]
-        proc = subprocess.run(
-            cmd,
-            cwd=str(self.workspace_path.resolve()),
-            env=safe_env,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if proc.returncode != 0:
-            raise git.GitCommandError(
+        with self._state_lock:
+            validate_workspace_containment(self.workspace_path, self.settings.workspaces_root)
+            _assert_safe_repo_git_config(self.workspace_path)
+            self._apply_safe_git_env(repo, pin_repo_paths=True)
+            safe_env = _build_safe_git_env(self.workspace_path, pin_repo_paths=True)
+            if extra_env:
+                safe_env.update(extra_env)
+            cmd = ["git", *_SAFE_GIT_CONFIG_ARGS, *extra_config_args, *args]
+            proc = subprocess.run(
                 cmd,
-                proc.returncode,
-                proc.stderr.encode("utf-8", errors="replace"),
-                proc.stdout.encode("utf-8", errors="replace"),
+                cwd=str(self.workspace_path.resolve()),
+                env=safe_env,
+                capture_output=True,
+                text=True,
+                timeout=timeout_seconds,
+                check=False,
             )
-        return proc.stdout
+            if proc.returncode != 0:
+                raise git.GitCommandError(
+                    cmd,
+                    proc.returncode,
+                    proc.stderr.encode("utf-8", errors="replace"),
+                    proc.stdout.encode("utf-8", errors="replace"),
+                )
+            return proc.stdout
 
     @property
     def repo(self) -> Repo:
-        """Access the underlying GitPython Repo instance."""
-        validate_workspace_containment(self.workspace_path, self.settings.workspaces_root)
-        if self._repo is None:
-            if not (self.workspace_path / ".git").exists():
-                raise GitWorkspaceError(
-                    f"No git repository initialized at {self.workspace_path}"
-                )
-            _assert_safe_repo_git_config(self.workspace_path)
-            self._repo = Repo(str(self.workspace_path))
-            self._apply_safe_git_env(self._repo, pin_repo_paths=True)
-        return self._repo
+        """Access the underlying GitPython Repo instance (thread-safe initialization)."""
+        with self._state_lock:
+            validate_workspace_containment(self.workspace_path, self.settings.workspaces_root)
+            if self._repo is None:
+                if not (self.workspace_path / ".git").exists():
+                    raise GitWorkspaceError(
+                        f"No git repository initialized at {self.workspace_path}"
+                    )
+                _assert_safe_repo_git_config(self.workspace_path)
+                self._repo = Repo(str(self.workspace_path))
+                self._apply_safe_git_env(self._repo, pin_repo_paths=True)
+            return self._repo
 
     def validate_safe_path(self, relative_or_abs_path: str | Path) -> Path:
         """Validate and normalize a file path, ensuring it stays strictly inside the workspace and outside .git/."""
@@ -775,56 +888,60 @@ class GitWorkspaceManager:
             )
         return resolved
 
-    def initialize_workspace(
+    def _prepare_initialize_workspace(
         self,
         repository_url: str,
-        base_branch: str = "main",
-        working_branch: Optional[str] = None,
-        shallow_clone: bool = True,
-        token: Optional[str] = None,
-    ) -> str:
-        """Clone remote repository or local repository after strict validation and create working branch."""
-        validate_workspace_containment(self.workspace_path, self.settings.workspaces_root)
-        branch_name = working_branch or f"agent-fix/{self.task_id}"
-        validate_git_ref_name(base_branch, kind="base_branch")
-        validate_git_ref_name(branch_name, kind="working_branch")
+        base_branch: str,
+        working_branch: Optional[str],
+        shallow_clone: bool,
+        token: Optional[str],
+    ) -> Tuple[str, str, str, bool, str, str, List[str], Dict[str, str], Optional[str]]:
+        """Validate targets, prepare fresh workspace dir, and build hardened git clone command/env."""
+        with self._state_lock:
+            validate_workspace_containment(self.workspace_path, self.settings.workspaces_root)
+            branch_name = working_branch or f"agent-fix/{self.task_id}"
+            validate_git_ref_name(base_branch, kind="base_branch")
+            validate_git_ref_name(branch_name, kind="working_branch")
 
-        effective_token = token or self.settings.github_token
-        is_local_repo, validated_target = _validate_repository_target(repository_url, self.settings)
-        self._expected_repository_url = validated_target
-        self._expected_is_local = is_local_repo
+            effective_token = token or self.settings.github_token
+            is_local_repo, validated_target = _validate_repository_target(repository_url, self.settings)
+            init_id = uuid.uuid4().hex
+            self._active_init_id = init_id
+            self._expected_repository_url = validated_target
+            self._expected_is_local = is_local_repo
+            if self._repo is not None:
+                self._repo.close()
+                self._repo = None
 
-        # Ensure fresh workspace directory only after target and branch validation succeed.
-        if self.workspace_path.exists():
-            shutil.rmtree(self.workspace_path, ignore_errors=True)
-        self.workspace_path.mkdir(parents=True, exist_ok=True)
+            # Ensure fresh workspace directory only after target and branch validation succeed.
+            if self.workspace_path.exists():
+                shutil.rmtree(self.workspace_path, ignore_errors=True)
+            self.workspace_path.mkdir(parents=True, exist_ok=True)
 
-        safe_clone_env = _build_safe_git_env(pin_repo_paths=False)
-        remote_cli_args: Tuple[str, ...] = ()
-        if not is_local_repo:
-            allow_http = self.settings.allow_http_git_urls and self.settings.app_env != "production"
-            scheme, host, _ = _normalize_repo_url(validated_target, allow_http=allow_http)
-            remote_cli_args, remote_env = _build_remote_git_security(
-                self.settings,
-                scheme=scheme,
-                host=host,
-                token=effective_token,
-            )
-            safe_clone_env.update(remote_env)
-        else:
-            clone_cfg_pairs: List[Tuple[str, str]] = [
-                ("init.templateDir", ""),
-                ("core.hooksPath", "/dev/null"),
-                ("core.fsmonitor", "false"),
-            ]
-            safe_clone_env["GIT_CONFIG_COUNT"] = str(len(clone_cfg_pairs))
-            for idx, (cfg_k, cfg_v) in enumerate(clone_cfg_pairs):
-                safe_clone_env[f"GIT_CONFIG_KEY_{idx}"] = cfg_k
-                safe_clone_env[f"GIT_CONFIG_VALUE_{idx}"] = cfg_v
+            safe_clone_env = _build_safe_git_env(pin_repo_paths=False)
+            remote_cli_args: Tuple[str, ...] = ()
+            if not is_local_repo:
+                allow_http = self.settings.allow_http_git_urls and self.settings.app_env != "production"
+                scheme, host, _ = _normalize_repo_url(validated_target, allow_http=allow_http)
+                remote_cli_args, remote_env = _build_remote_git_security(
+                    self.settings,
+                    scheme=scheme,
+                    host=host,
+                    token=effective_token,
+                )
+                safe_clone_env.update(remote_env)
+            else:
+                clone_cfg_pairs: List[Tuple[str, str]] = [
+                    ("init.templateDir", ""),
+                    ("core.hooksPath", "/dev/null"),
+                    ("core.fsmonitor", "false"),
+                ]
+                safe_clone_env["GIT_CONFIG_COUNT"] = str(len(clone_cfg_pairs))
+                for idx, (cfg_k, cfg_v) in enumerate(clone_cfg_pairs):
+                    safe_clone_env[f"GIT_CONFIG_KEY_{idx}"] = cfg_k
+                    safe_clone_env[f"GIT_CONFIG_VALUE_{idx}"] = cfg_v
 
-        try:
             sanitized_url = self._sanitize_url(validated_target)
-            logger.info(f"Cloning {sanitized_url} into {self.workspace_path}")
             clone_cmd = ["git", *_SAFE_GIT_CONFIG_ARGS, *remote_cli_args, "clone"]
             if is_local_repo:
                 clone_cmd.extend(["--", validated_target, str(self.workspace_path)])
@@ -834,11 +951,103 @@ class GitWorkspaceManager:
                 clone_cmd.append("--no-checkout")
                 clone_cmd.extend(["--", validated_target, str(self.workspace_path)])
 
+            return (
+                init_id,
+                branch_name,
+                base_branch,
+                is_local_repo,
+                validated_target,
+                sanitized_url,
+                clone_cmd,
+                safe_clone_env,
+                effective_token,
+            )
+
+    def _cleanup_failed_initialize(self, init_id: str) -> None:
+        """Remove partial clone artifacts only if this initialization still owns the workspace."""
+        with self._state_lock:
+            if self._active_init_id != init_id:
+                return
+            self._active_init_id = None
+            if self._repo is not None:
+                try:
+                    self._repo.close()
+                except Exception:
+                    pass
+                self._repo = None
+            try:
+                validate_workspace_containment(self.workspace_path, self.settings.workspaces_root)
+                if self.workspace_path.exists():
+                    shutil.rmtree(self.workspace_path, ignore_errors=True)
+            except Exception as cleanup_err:
+                logger.warning(f"Failed cleaning partial workspace {self.workspace_path}: {cleanup_err}")
+
+    def _finalize_initialize_workspace(
+        self,
+        base_branch: str,
+        branch_name: str,
+        init_id: Optional[str] = None,
+    ) -> str:
+        """Validate cloned .git/config, attach Repo safely, and checkout working branch."""
+        with self._state_lock:
+            if init_id is not None and self._active_init_id != init_id:
+                raise GitWorkspaceError("Workspace initialization was superseded by another operation")
+            repo = Repo(str(self.workspace_path))
+            self._repo = repo
+            _assert_safe_repo_git_config(self.workspace_path)
+            self._apply_safe_git_env(repo, pin_repo_paths=True)
+
+            # Ensure we are on the base branch or checkout base
+            try:
+                self._run_safe_git(repo, "checkout", base_branch)
+            except git.GitCommandError:
+                # If remote default branch is master/other, stay on current head
+                base_branch = repo.active_branch.name
+
+            # Create and switch to working branch
+            new_branch = repo.create_head(branch_name, force=True)
+            self._run_safe_git(repo, "checkout", new_branch.name)
+            if init_id is not None and self._active_init_id == init_id:
+                self._active_init_id = None
+
+        logger.info(f"Created and checked out working branch '{branch_name}' from '{base_branch}'")
+        return branch_name
+
+    def initialize_workspace(
+        self,
+        repository_url: str,
+        base_branch: str = "main",
+        working_branch: Optional[str] = None,
+        shallow_clone: bool = True,
+        token: Optional[str] = None,
+        timeout_seconds: Optional[float] = None,
+    ) -> str:
+        """Clone remote repository or local repository after strict validation and create working branch."""
+        (
+            init_id,
+            branch_name,
+            resolved_base_branch,
+            is_local_repo,
+            _validated_target,
+            sanitized_url,
+            clone_cmd,
+            safe_clone_env,
+            effective_token,
+        ) = self._prepare_initialize_workspace(
+            repository_url, base_branch, working_branch, shallow_clone, token
+        )
+        resolved_timeout = timeout_seconds or (
+            DEFAULT_GIT_LOCAL_TIMEOUT_SECONDS if is_local_repo else DEFAULT_GIT_REMOTE_TIMEOUT_SECONDS
+        )
+
+        try:
+            logger.info(f"Cloning {sanitized_url} into {self.workspace_path}")
             proc = subprocess.run(
                 clone_cmd,
                 env=safe_clone_env,
                 capture_output=True,
                 text=True,
+                timeout=resolved_timeout,
                 check=False,
             )
             if proc.returncode != 0:
@@ -848,26 +1057,78 @@ class GitWorkspaceManager:
                     proc.stderr.encode("utf-8", errors="replace"),
                     proc.stdout.encode("utf-8", errors="replace"),
                 )
-            self._repo = Repo(str(self.workspace_path))
-
-            _assert_safe_repo_git_config(self.workspace_path)
-            self._apply_safe_git_env(self._repo, pin_repo_paths=True)
-
-            # Ensure we are on the base branch or checkout base
-            try:
-                self._run_safe_git(self._repo, "checkout", base_branch)
-            except git.GitCommandError:
-                # If remote default branch is master/other, stay on current head
-                base_branch = self._repo.active_branch.name
-
-            # Create and switch to working branch
-            new_branch = self._repo.create_head(branch_name, force=True)
-            self._run_safe_git(self._repo, "checkout", new_branch.name)
-
-            logger.info(f"Created and checked out working branch '{branch_name}' from '{base_branch}'")
-            return branch_name
+            return self._finalize_initialize_workspace(resolved_base_branch, branch_name, init_id=init_id)
 
         except Exception as e:
+            self._cleanup_failed_initialize(init_id)
+            error_msg = _scrub_git_secrets(str(e), effective_token)
+            logger.error(f"Failed to initialize workspace for {self._sanitize_url(repository_url)}: {error_msg}")
+            raise GitWorkspaceError(f"Failed to clone/initialize repository: {error_msg}") from e
+
+    async def ainitialize_workspace(
+        self,
+        repository_url: str,
+        base_branch: str = "main",
+        working_branch: Optional[str] = None,
+        shallow_clone: bool = True,
+        token: Optional[str] = None,
+        timeout_seconds: Optional[float] = None,
+    ) -> str:
+        """Asynchronously clone and initialize repository without blocking the event loop."""
+        (
+            init_id,
+            branch_name,
+            resolved_base_branch,
+            is_local_repo,
+            _validated_target,
+            sanitized_url,
+            clone_cmd,
+            safe_clone_env,
+            effective_token,
+        ) = await asyncio.to_thread(
+            self._prepare_initialize_workspace,
+            repository_url,
+            base_branch,
+            working_branch,
+            shallow_clone,
+            token,
+        )
+        resolved_timeout = timeout_seconds or (
+            DEFAULT_GIT_LOCAL_TIMEOUT_SECONDS if is_local_repo else DEFAULT_GIT_REMOTE_TIMEOUT_SECONDS
+        )
+
+        try:
+            logger.info(f"Cloning {sanitized_url} into {self.workspace_path}")
+            stdout_text, stderr_text, returncode = await _run_async_git_subprocess(
+                clone_cmd,
+                env=safe_clone_env,
+                timeout_seconds=resolved_timeout,
+            )
+            if returncode != 0:
+                raise git.GitCommandError(
+                    ["git", "clone", "--", sanitized_url, str(self.workspace_path)],
+                    returncode,
+                    stderr_text.encode("utf-8", errors="replace"),
+                    stdout_text.encode("utf-8", errors="replace"),
+                )
+            return await asyncio.to_thread(
+                self._finalize_initialize_workspace,
+                resolved_base_branch,
+                branch_name,
+                init_id,
+            )
+
+        except asyncio.CancelledError:
+            try:
+                await asyncio.shield(asyncio.to_thread(self._cleanup_failed_initialize, init_id))
+            except Exception as cleanup_err:
+                logger.warning(f"Failed cleaning workspace after clone cancellation: {cleanup_err}")
+            raise
+        except Exception as e:
+            try:
+                await asyncio.to_thread(self._cleanup_failed_initialize, init_id)
+            except Exception as cleanup_err:
+                logger.warning(f"Failed cleaning workspace after clone failure: {cleanup_err}")
             error_msg = _scrub_git_secrets(str(e), effective_token)
             logger.error(f"Failed to initialize workspace for {self._sanitize_url(repository_url)}: {error_msg}")
             raise GitWorkspaceError(f"Failed to clone/initialize repository: {error_msg}") from e
@@ -893,6 +1154,7 @@ class GitWorkspaceManager:
             env=safe_init_env,
             capture_output=True,
             text=True,
+            timeout=DEFAULT_GIT_LOCAL_TIMEOUT_SECONDS,
             check=False,
         )
         if proc.returncode != 0:
@@ -900,67 +1162,71 @@ class GitWorkspaceManager:
                 f"Failed to initialize local repository: {proc.stderr.strip() or proc.stdout.strip()}"
             )
 
-        _assert_safe_repo_git_config(self.workspace_path)
-        self._repo = Repo(str(self.workspace_path))
-        self._apply_safe_git_env(self._repo, pin_repo_paths=True)
-        return self._repo
+        with self._state_lock:
+            _assert_safe_repo_git_config(self.workspace_path)
+            self._repo = Repo(str(self.workspace_path))
+            self._apply_safe_git_env(self._repo, pin_repo_paths=True)
+            return self._repo
 
     def get_status(self) -> Dict[str, List[str]]:
         """Return categorized git status using hardened host git status subprocess."""
-        repo = self.repo
-        staged_files: List[str] = []
-        modified_files: List[str] = []
-        deleted_files: List[str] = []
-        untracked_files: List[str] = []
+        with self._state_lock:
+            repo = self.repo
+            staged_files: List[str] = []
+            modified_files: List[str] = []
+            deleted_files: List[str] = []
+            untracked_files: List[str] = []
 
-        raw = self._run_safe_git(repo, "status", "--porcelain=v1", "-z", "--untracked-files=all")
-        entries = raw.split("\x00")
-        idx = 0
-        while idx < len(entries):
-            entry = entries[idx]
-            idx += 1
-            if not entry or len(entry) < 4:
-                continue
-            x, y = entry[0], entry[1]
-            path = entry[3:]
-            if x in ("R", "C") and idx < len(entries):
-                # Porcelain -z emits an extra NUL-separated source path for renames/copies.
+            raw = self._run_safe_git(repo, "status", "--porcelain=v1", "-z", "--untracked-files=all")
+            entries = raw.split("\x00")
+            idx = 0
+            while idx < len(entries):
+                entry = entries[idx]
                 idx += 1
-            if x == "?" and y == "?":
-                untracked_files.append(path)
-                continue
-            if x not in (" ", "?"):
-                staged_files.append(path)
-            if y == "M":
-                modified_files.append(path)
-            elif y == "D":
-                deleted_files.append(path)
+                if not entry or len(entry) < 4:
+                    continue
+                x, y = entry[0], entry[1]
+                path = entry[3:]
+                if x in ("R", "C") and idx < len(entries):
+                    # Porcelain -z emits an extra NUL-separated source path for renames/copies.
+                    idx += 1
+                if x == "?" and y == "?":
+                    untracked_files.append(path)
+                    continue
+                if x not in (" ", "?"):
+                    staged_files.append(path)
+                if y == "M":
+                    modified_files.append(path)
+                elif y == "D":
+                    deleted_files.append(path)
 
-        return {
-            "untracked": untracked_files,
-            "modified": modified_files,
-            "deleted": deleted_files,
-            "staged": staged_files,
-        }
+            return {
+                "untracked": untracked_files,
+                "modified": modified_files,
+                "deleted": deleted_files,
+                "staged": staged_files,
+            }
 
     def get_diff(self, against_branch: Optional[str] = None) -> str:
         """Get git diff output either working-tree vs HEAD or against a base branch."""
-        repo = self.repo
-        if against_branch is not None:
-            validate_git_ref_name(against_branch, kind="branch")
-        try:
-            if against_branch:
-                return self._run_safe_git(repo, "diff", "--no-ext-diff", "--no-textconv", against_branch)
-            if repo.head.is_valid():
-                return self._run_safe_git(repo, "diff", "--no-ext-diff", "--no-textconv", "HEAD")
-            return self._run_safe_git(repo, "diff", "--no-ext-diff", "--no-textconv")
-        except git.GitCommandError as e:
-            logger.warning(f"Error fetching git diff: {e}")
-            return ""
+        with self._state_lock:
+            repo = self.repo
+            if against_branch is not None:
+                validate_git_ref_name(against_branch, kind="branch")
+            try:
+                if against_branch:
+                    return self._run_safe_git(repo, "diff", "--no-ext-diff", "--no-textconv", against_branch)
+                if repo.head.is_valid():
+                    return self._run_safe_git(repo, "diff", "--no-ext-diff", "--no-textconv", "HEAD")
+                return self._run_safe_git(repo, "diff", "--no-ext-diff", "--no-textconv")
+            except git.GitCommandError as e:
+                logger.warning(f"Error fetching git diff: {e}")
+                return ""
 
     def stage_all(self) -> None:
         """Stage all tracked and untracked changes."""
-        self._run_safe_git(self.repo, "add", "-A")
+        with self._state_lock:
+            self._run_safe_git(self.repo, "add", "-A")
 
     def commit(
         self,
@@ -969,21 +1235,100 @@ class GitWorkspaceManager:
         author_email: str = "agent@autonomous-swe.local",
     ) -> str:
         """Stage all modifications and create a commit without executing repo hooks."""
-        repo = self.repo
-        _assert_safe_repo_git_config(self.workspace_path)
-        self.stage_all()
+        with self._state_lock:
+            repo = self.repo
+            _assert_safe_repo_git_config(self.workspace_path)
+            self.stage_all()
 
-        status_now = self.get_status()
-        if not any(status_now.values()):
-            logger.warning("No changes to commit.")
-            if repo.head.is_valid():
-                return repo.head.commit.hexsha
-            return ""
+            status_now = self.get_status()
+            if not any(status_now.values()):
+                logger.warning("No changes to commit.")
+                if repo.head.is_valid():
+                    return repo.head.commit.hexsha
+                return ""
 
-        author = git.Actor(author_name, author_email)
-        commit = repo.index.commit(message, author=author, committer=author, skip_hooks=True)
-        logger.info(f"Created commit {commit.hexsha[:7]}: {message.splitlines()[0]}")
-        return commit.hexsha
+            author = git.Actor(author_name, author_email)
+            commit = repo.index.commit(message, author=author, committer=author, skip_hooks=True)
+            logger.info(f"Created commit {commit.hexsha[:7]}: {message.splitlines()[0]}")
+            return commit.hexsha
+
+    def _prepare_push(
+        self,
+        branch_name: Optional[str],
+        remote_name: str,
+        token: Optional[str],
+        force: bool,
+    ) -> Tuple[Repo, str, str, Tuple[str, ...], Tuple[str, ...], Dict[str, str], Optional[str]]:
+        """Validate workspace, remote, and ref before pushing, returning hardened args and env."""
+        with self._state_lock:
+            validate_workspace_containment(self.workspace_path, self.settings.workspaces_root)
+            _assert_safe_repo_git_config(self.workspace_path)
+            if not isinstance(remote_name, str) or not _REMOTE_NAME_RE.match(remote_name):
+                raise GitWorkspaceError(f"Invalid Git remote name: {remote_name!r}")
+            repo = self.repo
+            target_branch = branch_name or repo.active_branch.name
+            validate_git_ref_name(target_branch, kind="branch")
+            effective_token = token or self.settings.github_token
+
+            remotes_dict = {r.name: r for r in repo.remotes}
+            if remote_name not in remotes_dict:
+                raise GitWorkspaceError(
+                    f"Remote '{remote_name}' does not exist in workspace repository."
+                )
+
+            remote = remotes_dict[remote_name]
+            remote_url = remote.url
+
+            # Reject any configured pushurl override in .git/config
+            with remote.config_reader as cr:
+                if cr.has_option("pushurl"):
+                    raise GitWorkspaceError("Unexpected pushurl configured in .git/config")
+
+            is_local_remote, validated_remote_url = _validate_repository_target(remote_url, self.settings)
+            expected_url = self._expected_repository_url
+            if expected_url is not None:
+                expected_is_local, expected_target = _validate_repository_target(
+                    expected_url, self.settings
+                )
+                if is_local_remote != expected_is_local:
+                    raise GitWorkspaceError("Remote origin URL type does not match expected repository")
+                if is_local_remote:
+                    if Path(validated_remote_url).resolve() != Path(expected_target).resolve():
+                        raise GitWorkspaceError("Remote origin URL does not match expected local repository")
+                else:
+                    allow_http = self.settings.allow_http_git_urls and self.settings.app_env != "production"
+                    if _normalize_repo_url(validated_remote_url, allow_http=allow_http) != _normalize_repo_url(
+                        expected_target, allow_http=allow_http
+                    ):
+                        raise GitWorkspaceError("Remote origin URL does not match expected repository URL")
+
+            remote_cli_args: Tuple[str, ...] = ()
+            remote_extra_env: Dict[str, str] = {}
+            if not is_local_remote:
+                allow_http = self.settings.allow_http_git_urls and self.settings.app_env != "production"
+                scheme, host, _ = _normalize_repo_url(validated_remote_url, allow_http=allow_http)
+                remote_cli_args, remote_extra_env = _build_remote_git_security(
+                    self.settings,
+                    scheme=scheme,
+                    host=host,
+                    token=effective_token,
+                )
+
+            refspec = f"refs/heads/{target_branch}:refs/heads/{target_branch}"
+            push_args: List[str] = ["push"]
+            if force:
+                push_args.append("--force")
+            push_args.extend([remote_name, refspec])
+            sanitized_url = self._sanitize_url(remote_url)
+            return (
+                repo,
+                target_branch,
+                sanitized_url,
+                tuple(push_args),
+                remote_cli_args,
+                remote_extra_env,
+                effective_token,
+            )
 
     def push(
         self,
@@ -991,81 +1336,84 @@ class GitWorkspaceManager:
         remote_name: str = "origin",
         token: Optional[str] = None,
         force: bool = False,
+        timeout_seconds: float = DEFAULT_GIT_REMOTE_TIMEOUT_SECONDS,
     ) -> str:
         """Push local working branch to the remote origin repository."""
-        validate_workspace_containment(self.workspace_path, self.settings.workspaces_root)
-        _assert_safe_repo_git_config(self.workspace_path)
-        if not isinstance(remote_name, str) or not _REMOTE_NAME_RE.match(remote_name):
-            raise GitWorkspaceError(f"Invalid Git remote name: {remote_name!r}")
-        repo = self.repo
-        target_branch = branch_name or repo.active_branch.name
-        validate_git_ref_name(target_branch, kind="branch")
-        effective_token = token or self.settings.github_token
+        with self._state_lock:
+            (
+                repo,
+                target_branch,
+                sanitized_url,
+                push_args,
+                remote_cli_args,
+                remote_extra_env,
+                effective_token,
+            ) = self._prepare_push(branch_name, remote_name, token, force)
 
-        remotes_dict = {r.name: r for r in repo.remotes}
-        if remote_name not in remotes_dict:
-            raise GitWorkspaceError(
-                f"Remote '{remote_name}' does not exist in workspace repository."
-            )
+            try:
+                logger.info(f"Pushing branch '{target_branch}' to {remote_name} ({sanitized_url})")
+                self._run_safe_git(
+                    repo,
+                    *push_args,
+                    extra_env=remote_extra_env,
+                    extra_config_args=remote_cli_args,
+                    timeout_seconds=timeout_seconds,
+                )
+                logger.info(f"Successfully pushed '{target_branch}' to {remote_name}")
+                return target_branch
 
-        remote = remotes_dict[remote_name]
-        remote_url = remote.url
+            except git.GitCommandError as e:
+                error_msg = _scrub_git_secrets(str(e), effective_token)
+                logger.error(f"Failed to push branch '{target_branch}' to {remote_name}: {error_msg}")
+                raise GitWorkspaceError(f"Failed to push branch '{target_branch}' to remote: {error_msg}") from e
+            except Exception as e:
+                error_msg = _scrub_git_secrets(str(e), effective_token)
+                logger.error(f"Unexpected error pushing branch '{target_branch}': {error_msg}")
+                raise GitWorkspaceError(f"Failed to push branch '{target_branch}': {error_msg}") from e
 
-        # Reject any configured pushurl override in .git/config
-        with remote.config_reader as cr:
-            if cr.has_option("pushurl"):
-                raise GitWorkspaceError("Unexpected pushurl configured in .git/config")
+    async def apush(
+        self,
+        branch_name: Optional[str] = None,
+        remote_name: str = "origin",
+        token: Optional[str] = None,
+        force: bool = False,
+        timeout_seconds: float = DEFAULT_GIT_REMOTE_TIMEOUT_SECONDS,
+    ) -> str:
+        """Asynchronously push local working branch without blocking the event loop."""
+        (
+            repo,
+            target_branch,
+            sanitized_url,
+            push_args,
+            remote_cli_args,
+            remote_extra_env,
+            effective_token,
+        ) = await asyncio.to_thread(self._prepare_push, branch_name, remote_name, token, force)
 
-        is_local_remote, validated_remote_url = _validate_repository_target(remote_url, self.settings)
-        if self._expected_repository_url is not None:
-            expected_is_local, expected_target = _validate_repository_target(
-                self._expected_repository_url, self.settings
-            )
-            if is_local_remote != expected_is_local:
-                raise GitWorkspaceError("Remote origin URL type does not match expected repository")
-            if is_local_remote:
-                if Path(validated_remote_url).resolve() != Path(expected_target).resolve():
-                    raise GitWorkspaceError("Remote origin URL does not match expected local repository")
-            else:
-                allow_http = self.settings.allow_http_git_urls and self.settings.app_env != "production"
-                if _normalize_repo_url(validated_remote_url, allow_http=allow_http) != _normalize_repo_url(
-                    expected_target, allow_http=allow_http
-                ):
-                    raise GitWorkspaceError("Remote origin URL does not match expected repository URL")
-
-        remote_cli_args: Tuple[str, ...] = ()
-        remote_extra_env: Dict[str, str] = {}
-        push_target = remote_name
-        if not is_local_remote:
-            allow_http = self.settings.allow_http_git_urls and self.settings.app_env != "production"
-            scheme, host, _ = _normalize_repo_url(validated_remote_url, allow_http=allow_http)
-            remote_cli_args, remote_extra_env = _build_remote_git_security(
-                self.settings,
-                scheme=scheme,
-                host=host,
-                token=effective_token,
-            )
+        safe_env = _build_safe_git_env(self.workspace_path, pin_repo_paths=True)
+        safe_env.update(remote_extra_env)
+        cmd = ["git", *_SAFE_GIT_CONFIG_ARGS, *remote_cli_args, *push_args]
 
         try:
-            sanitized_url = self._sanitize_url(remote_url)
             logger.info(f"Pushing branch '{target_branch}' to {remote_name} ({sanitized_url})")
-
-            refspec = f"refs/heads/{target_branch}:refs/heads/{target_branch}"
-            push_args = ["push"]
-            if force:
-                push_args.append("--force")
-            push_args.extend([push_target, refspec])
-
-            self._run_safe_git(
-                repo,
-                *push_args,
-                extra_env=remote_extra_env,
-                extra_config_args=remote_cli_args,
+            stdout_text, stderr_text, returncode = await _run_async_git_subprocess(
+                cmd,
+                cwd=str(self.workspace_path.resolve()),
+                env=safe_env,
+                timeout_seconds=timeout_seconds,
             )
-
+            if returncode != 0:
+                raise git.GitCommandError(
+                    cmd,
+                    returncode,
+                    stderr_text.encode("utf-8", errors="replace"),
+                    stdout_text.encode("utf-8", errors="replace"),
+                )
             logger.info(f"Successfully pushed '{target_branch}' to {remote_name}")
             return target_branch
 
+        except asyncio.CancelledError:
+            raise
         except git.GitCommandError as e:
             error_msg = _scrub_git_secrets(str(e), effective_token)
             logger.error(f"Failed to push branch '{target_branch}' to {remote_name}: {error_msg}")
@@ -1075,30 +1423,63 @@ class GitWorkspaceManager:
             logger.error(f"Unexpected error pushing branch '{target_branch}': {error_msg}")
             raise GitWorkspaceError(f"Failed to push branch '{target_branch}': {error_msg}") from e
 
+    async def aget_status(self) -> Dict[str, List[str]]:
+        """Asynchronously return categorized git status."""
+        return await asyncio.to_thread(self.get_status)
+
+    async def aget_diff(self, against_branch: Optional[str] = None) -> str:
+        """Asynchronously return unified git diff."""
+        return await asyncio.to_thread(self.get_diff, against_branch)
+
+    async def acommit(
+        self,
+        message: str,
+        author_name: str = "AI Software Engineer Agent",
+        author_email: str = "agent@autonomous-swe.local",
+    ) -> str:
+        """Asynchronously stage and commit changes."""
+        return await asyncio.to_thread(self.commit, message, author_name, author_email)
+
+    async def aget_active_branch_name(self) -> str:
+        """Asynchronously read the active branch name."""
+        def _read() -> str:
+            with self._state_lock:
+                return self.repo.active_branch.name
+        return await asyncio.to_thread(_read)
+
+    async def aget_origin_url(self) -> Optional[str]:
+        """Asynchronously read the origin remote URL if configured."""
+        def _read() -> Optional[str]:
+            with self._state_lock:
+                return self.repo.remotes.origin.url if hasattr(self.repo.remotes, "origin") else None
+        return await asyncio.to_thread(_read)
+
     def get_commit_log(self, max_count: int = 10) -> List[Dict[str, Any]]:
         """Retrieve recent commit history."""
-        repo = self.repo
-        commits = []
-        try:
-            for commit in repo.iter_commits(max_count=max_count):
-                commits.append({
-                    "sha": commit.hexsha,
-                    "short_sha": commit.hexsha[:7],
-                    "message": commit.message.strip(),
-                    "author": commit.author.name,
-                    "authored_datetime": commit.authored_datetime.isoformat(),
-                })
-        except ValueError:
-            # Empty repository without commits
-            pass
-        return commits
+        with self._state_lock:
+            repo = self.repo
+            commits = []
+            try:
+                for commit in repo.iter_commits(max_count=max_count):
+                    commits.append({
+                        "sha": commit.hexsha,
+                        "short_sha": commit.hexsha[:7],
+                        "message": commit.message.strip(),
+                        "author": commit.author.name,
+                        "authored_datetime": commit.authored_datetime.isoformat(),
+                    })
+            except ValueError:
+                # Empty repository without commits
+                pass
+            return commits
 
     def cleanup(self) -> None:
         """Remove the workspace directory from disk."""
-        validate_workspace_containment(self.workspace_path, self.settings.workspaces_root)
-        if self._repo:
-            self._repo.close()
-            self._repo = None
-        if self.workspace_path.exists():
-            shutil.rmtree(self.workspace_path, ignore_errors=True)
-            logger.info(f"Cleaned up workspace at {self.workspace_path}")
+        with self._state_lock:
+            validate_workspace_containment(self.workspace_path, self.settings.workspaces_root)
+            if self._repo:
+                self._repo.close()
+                self._repo = None
+            if self.workspace_path.exists():
+                shutil.rmtree(self.workspace_path, ignore_errors=True)
+                logger.info(f"Cleaned up workspace at {self.workspace_path}")

@@ -5,6 +5,7 @@ import logging
 import os
 import shlex
 import stat
+import threading
 import time
 from pathlib import Path
 from typing import Dict, Optional, Sequence, Union
@@ -38,25 +39,70 @@ class DockerSandbox(BaseSandbox):
         self.cpu_limit = cpu_limit or settings.sandbox_cpu_limit
         self.container_id: Optional[str] = None
         self._docker_client = None
+        self._state_lock = threading.Lock()
+        self._generation: int = 0
+        self._cleanup_task: Optional[asyncio.Task[None]] = None
+        self._owner_loop: Optional[asyncio.AbstractEventLoop] = None
+        self._cleanup_in_progress: bool = False
+
+    def _bind_or_check_loop(self) -> asyncio.AbstractEventLoop:
+        """Bind this sandbox instance to a single event loop and reject cross-loop use."""
+        current_loop = asyncio.get_running_loop()
+        with self._state_lock:
+            if self._owner_loop is None:
+                self._owner_loop = current_loop
+            elif self._owner_loop is not current_loop:
+                raise RuntimeError(
+                    "DockerSandbox instance cannot be used or cleaned up across different event loops"
+                )
+        return current_loop
 
     def _get_docker_client(self):
         """Retrieve Docker client."""
         if self._docker_client is None:
-            import docker
-            self._docker_client = docker.from_env()
+            with self._state_lock:
+                if self._docker_client is None:
+                    import docker
+                    self._docker_client = docker.from_env(timeout=30)
         return self._docker_client
 
+    def _sync_remove_container(self, container_id: str) -> None:
+        """Synchronously force-remove a container by ID (runs in worker thread)."""
+        client = self._get_docker_client()
+        try:
+            container = client.containers.get(container_id)
+            container.remove(force=True)
+            logger.info(f"Removed Docker sandbox container: {container_id[:12]}")
+        except Exception as exc:
+            # Treat already-removed containers (docker.errors.NotFound) as cleanly gone
+            if exc.__class__.__name__ == "NotFound" or "404" in str(exc):
+                logger.info(f"Docker sandbox container already removed: {container_id[:12]}")
+                return
+            raise
+
     def _ensure_container_running(self) -> str:
-        """Create and start container if not already active."""
+        """Create and start container if not already active, guarding against startup/cleanup races."""
         client = self._get_docker_client()
 
-        if self.container_id:
+        with self._state_lock:
+            if self._cleanup_in_progress or (
+                self._cleanup_task is not None and not self._cleanup_task.done()
+            ):
+                raise RuntimeError("DockerSandbox cleanup is still in progress")
+            my_gen = self._generation
+            existing_id = self.container_id
+
+        if existing_id:
             try:
-                container = client.containers.get(self.container_id)
+                container = client.containers.get(existing_id)
                 if container.status == "running":
-                    return self.container_id
+                    with self._state_lock:
+                        if self._generation == my_gen and self.container_id == existing_id:
+                            return existing_id
             except Exception:
-                self.container_id = None
+                with self._state_lock:
+                    if self.container_id == existing_id:
+                        self.container_id = None
 
         # Create new ephemeral container with dropped capabilities and isolated volume.
         # If .git exists as a real directory, mount it read-only at /workspace/.git.
@@ -90,13 +136,29 @@ class DockerSandbox(BaseSandbox):
             volumes=volumes,
             mem_limit=self.memory_limit,
             nano_cpus=nano_cpus,
+            pids_limit=256,
+            labels={"managed_by": "ai-swe-agent"},
             cap_drop=["ALL"],
             security_opt=["no-new-privileges:true"],
             network_mode="bridge",
         )
-        self.container_id = container.id
-        logger.info(f"Spawned Docker sandbox container: {self.container_id[:12]}")
-        return self.container_id
+
+        # Verify cleanup was not triggered while containers.run() was executing
+        with self._state_lock:
+            if self._generation != my_gen or self._cleanup_in_progress:
+                stale_id = container.id
+                self._state_lock.release()
+                try:
+                    self._sync_remove_container(stale_id)
+                except Exception as rm_err:
+                    logger.warning(f"Failed removing superseded container {stale_id}: {rm_err}")
+                finally:
+                    self._state_lock.acquire()
+                raise RuntimeError("DockerSandbox cleanup occurred during container startup")
+            self.container_id = container.id
+
+        logger.info(f"Spawned Docker sandbox container: {container.id[:12]}")
+        return container.id
 
     async def run_command(
         self,
@@ -106,6 +168,7 @@ class DockerSandbox(BaseSandbox):
         env: Optional[Dict[str, str]] = None,
     ) -> ExecutionResult:
         """Execute command inside the Docker container with timeout and policy checks."""
+        self._bind_or_check_loop()
         timeout = timeout_seconds or DEFAULT_TIMEOUT_SECONDS
         is_argv = isinstance(command, (list, tuple))
         if is_argv and not command:
@@ -135,15 +198,15 @@ class DockerSandbox(BaseSandbox):
 
         start_time = time.perf_counter()
         try:
-            # Run docker operations in a thread pool to avoid blocking the event loop
+            # Run all blocking Docker SDK operations in a worker thread
             container_id = await asyncio.to_thread(self._ensure_container_running)
-            client = self._get_docker_client()
-            container = client.containers.get(container_id)
 
             # Exec run (preferring direct argv exec without /bin/sh -c for argv commands)
             exec_cmd = [str(c) for c in command] if is_argv else ["/bin/sh", "-c", command_str]
 
             def _exec():
+                client = self._get_docker_client()
+                container = client.containers.get(container_id)
                 return container.exec_run(
                     cmd=exec_cmd,
                     workdir=workdir,
@@ -160,13 +223,23 @@ class DockerSandbox(BaseSandbox):
             stderr = stderr_bytes.decode("utf-8", errors="replace") if stderr_bytes else ""
             timed_out = False
 
+        except asyncio.CancelledError:
+            try:
+                await self.cleanup()
+            except Exception as cleanup_err:
+                logger.warning(f"Docker sandbox cleanup failed after cancellation: {cleanup_err}")
+            raise
+
         except asyncio.TimeoutError:
             exit_code = 124
             stdout = ""
             stderr = f"Command timed out after {timeout} seconds inside Docker sandbox."
             timed_out = True
             # Recreate container to clean up any stuck processes
-            await self.cleanup()
+            try:
+                await self.cleanup()
+            except Exception as cleanup_err:
+                logger.warning(f"Docker sandbox cleanup failed after timeout: {cleanup_err}")
 
         except Exception as e:
             logger.error(f"Docker sandbox execution error: {e}")
@@ -189,15 +262,39 @@ class DockerSandbox(BaseSandbox):
             timed_out=timed_out,
         )
 
-    async def cleanup(self) -> None:
-        """Stop and remove the Docker sandbox container."""
-        if self.container_id:
-            try:
-                client = self._get_docker_client()
-                container = client.containers.get(self.container_id)
-                await asyncio.to_thread(container.remove, force=True)
-                logger.info(f"Removed Docker sandbox container: {self.container_id[:12]}")
-            except Exception as e:
-                logger.warning(f"Error removing container {self.container_id}: {e}")
-            finally:
-                self.container_id = None
+    async def _remove_container(self, container_id: str) -> None:
+        """Remove container off the event loop; clear container_id only after confirmed removal."""
+        try:
+            await asyncio.to_thread(self._sync_remove_container, container_id)
+            with self._state_lock:
+                if self.container_id == container_id:
+                    self.container_id = None
+        except Exception as e:
+            logger.warning(f"Error removing container {container_id}: {e}")
+            raise
+        finally:
+            with self._state_lock:
+                self._cleanup_in_progress = False
+
+    async def cleanup(self, *, timeout_seconds: float = 10.0) -> None:
+        """Idempotently stop and remove the Docker sandbox container with bounded wait."""
+        current_loop = self._bind_or_check_loop()
+        with self._state_lock:
+            self._generation += 1
+            cid = self.container_id
+            if self._cleanup_task is not None and not self._cleanup_task.done():
+                cleanup_task = self._cleanup_task
+            else:
+                if not cid:
+                    return
+                self._cleanup_in_progress = True
+                cleanup_task = current_loop.create_task(
+                    self._remove_container(cid),
+                    name=f"docker-sandbox-cleanup-{cid[:12]}",
+                )
+                cleanup_task.add_done_callback(
+                    lambda t: t.exception() if not t.cancelled() else None
+                )
+                self._cleanup_task = cleanup_task
+
+        await asyncio.wait_for(asyncio.shield(cleanup_task), timeout=timeout_seconds)

@@ -802,8 +802,8 @@ async def test_lifespan_drains_active_knowledge_op_without_cancelling_workflow_t
     assert ks._active_ops == 1
     assert ks._ops_drained.is_set() is False
 
-    # Begin lifespan exit concurrently and confirm ks.close() waits for op to drain
-    exit_task = asyncio.create_task(lifespan_ctx.__aexit__(None, None, None))
+    # Begin non-cancelling shutdown (drain_workflows=False) concurrently and confirm ks.close() waits for op to drain
+    exit_task = asyncio.create_task(svc.shutdown(drain_workflows=False))
     await shutdown_started.wait()
     assert not exit_task.done()
     assert not bg_task.cancelled()
@@ -812,6 +812,7 @@ async def test_lifespan_drains_active_knowledge_op_without_cancelling_workflow_t
     release_op.set()
     await exit_task
     await bg_task
+    await lifespan_ctx.__aexit__(None, None, None)
 
     assert op_cancelled is False
     assert bg_task.cancelled() is False
@@ -847,12 +848,13 @@ async def test_lifespan_drains_active_knowledge_op_without_cancelling_workflow_t
         independent_bg = asyncio.create_task(_independent_worker())
         svc2._active_tasks["task-non-ks"] = independent_bg
         await non_ks_started.wait()
+        await svc2.shutdown(drain_workflows=False)
 
-    assert not independent_bg.cancelled()
-    assert not independent_bg.done()
-    assert non_ks_cancelled is False
-    release_non_ks.set()
-    assert await independent_bg == "ok"
+        assert not independent_bg.cancelled()
+        assert not independent_bg.done()
+        assert non_ks_cancelled is False
+        release_non_ks.set()
+        assert await independent_bg == "ok"
 
 
 # ---------------------------------------------------------------------------
@@ -1407,3 +1409,223 @@ async def test_api_create_task_and_approve_return_503_during_shutdown(
             assert approve_resp.status_code == 503
             assert approve_resp.headers.get("retry-after") == "5"
             assert approve_resp.json()["detail"] == "Service is shutting down. Please try again later."
+
+
+@pytest.mark.asyncio
+async def test_h5_lifespan_stops_active_workflows_before_dispose_db(
+    tmp_path, test_settings, monkeypatch
+):
+    """H5: Lifespan shutdown drains/cancels active workflows (recording CANCELLED) before dispose_db() runs."""
+    import app.database.session as db_session
+    import app.main as main_mod
+    from app.models.enums import TaskStatus
+
+    db_file = tmp_path / "h5_lifespan_order.db"
+    settings = _isolated_settings(test_settings, tmp_path, "h5_lifespan_order")
+    settings = settings.model_copy(
+        update={
+            "database_url": f"sqlite+aiosqlite:///{db_file}",
+            "llm_provider": "mock",
+            "knowledge_enabled": False,
+        }
+    )
+    await db_session.dispose_db()
+    monkeypatch.setattr(db_session, "get_settings", lambda: settings)
+
+    events: list[str] = []
+    orig_dispose_db = main_mod.dispose_db
+
+    async def tracked_dispose_db():
+        events.append("dispose_db")
+        await orig_dispose_db()
+
+    monkeypatch.setattr(main_mod, "dispose_db", tracked_dispose_db)
+
+    svc = TaskManagerService(
+        llm_client=MockLLMClient(default_response="done"),
+        workspace_service=WorkspaceService(root_dir=settings.workspaces_root),
+        settings=settings,
+    )
+    orig_shutdown = svc.shutdown
+
+    async def fast_shutdown(*, drain_workflows: bool = False, drain_timeout: float = 0.05):
+        # Use a short drain timeout in test so hung workflow is cancelled promptly
+        res = await orig_shutdown(drain_workflows=drain_workflows, drain_timeout=0.05)
+        events.append(f"shutdown(drain={drain_workflows})")
+        return res
+
+    svc.shutdown = fast_shutdown  # type: ignore[method-assign]
+    app_inst = create_app(task_manager=svc)
+
+    clone_entered = asyncio.Event()
+
+    class HangingGM:
+        def __init__(self, *a, **kw):
+            pass
+
+        async def ainitialize_workspace(self, *a, **kw):
+            clone_entered.set()
+            await asyncio.sleep(30)
+            return "main"
+
+    monkeypatch.setattr("app.services.task_service.GitWorkspaceManager", HangingGM)
+    monkeypatch.setattr(
+        "app.services.task_service.validate_repository_target",
+        lambda url, _s: (False, url),
+    )
+
+    try:
+        lifespan_ctx = app_inst.router.lifespan_context(app_inst)
+        await lifespan_ctx.__aenter__()
+
+        sf = db_session.get_session_factory()
+        async with sf() as s:
+            task_resp = await svc.create_and_start_task(
+                CreateTaskRequest(
+                    repository_url="https://github.com/octocat/Hello-World.git",
+                    user_instruction="Hung workflow",
+                    base_branch="main",
+                ),
+                s,
+                owner_id="test-owner",
+            )
+
+        await clone_entered.wait()
+        await lifespan_ctx.__aexit__(None, None, None)
+
+        assert events == ["shutdown(drain=True)", "dispose_db"]
+        # Re-open DB to verify cancellation status was persisted before dispose_db ran
+        sf_after = db_session.get_session_factory()
+        async with sf_after() as s_chk:
+            t_row = await TaskRepository(s_chk).get_task(task_resp.id)
+            assert t_row is not None
+            assert t_row.status == TaskStatus.CANCELLED.value
+    finally:
+        await db_session.dispose_db()
+
+
+@pytest.mark.asyncio
+async def test_h5_lifespan_cancellation_during_shutdown_waits_for_shutdown_before_dispose_db(
+    tmp_path, test_settings, monkeypatch
+):
+    """H5: Cancelling lifespan during svc.shutdown() waits for shutdown to finish before running dispose_db(), then propagates CancelledError."""
+    import app.database.session as db_session
+    import app.main as main_mod
+
+    db_file = tmp_path / "h5_lifespan_cancel_race.db"
+    settings = _isolated_settings(test_settings, tmp_path, "h5_lifespan_cancel_race")
+    settings = settings.model_copy(
+        update={
+            "database_url": f"sqlite+aiosqlite:///{db_file}",
+            "llm_provider": "mock",
+            "knowledge_enabled": False,
+        }
+    )
+    await db_session.dispose_db()
+    monkeypatch.setattr(db_session, "get_settings", lambda: settings)
+
+    events: list[str] = []
+    shutdown_entered = asyncio.Event()
+    release_shutdown = asyncio.Event()
+
+    orig_dispose_db = main_mod.dispose_db
+
+    async def tracked_dispose_db():
+        events.append("dispose_db")
+        await orig_dispose_db()
+
+    monkeypatch.setattr(main_mod, "dispose_db", tracked_dispose_db)
+
+    svc = TaskManagerService(
+        llm_client=MockLLMClient(default_response="done"),
+        workspace_service=WorkspaceService(root_dir=settings.workspaces_root),
+        settings=settings,
+    )
+
+    async def gated_shutdown(*, drain_workflows: bool = False, drain_timeout: float = 5.0):
+        shutdown_entered.set()
+        await release_shutdown.wait()
+        events.append("shutdown_finished")
+
+    svc.shutdown = gated_shutdown  # type: ignore[method-assign]
+    app_inst = create_app(task_manager=svc)
+
+    try:
+        lifespan_ctx = app_inst.router.lifespan_context(app_inst)
+        await lifespan_ctx.__aenter__()
+
+        exit_task = asyncio.create_task(lifespan_ctx.__aexit__(None, None, None))
+        await shutdown_entered.wait()
+
+        # Cancel lifespan exit while shutdown is blocked
+        exit_task.cancel()
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        assert "dispose_db" not in events
+        assert not exit_task.done()
+
+        # Release shutdown -> dispose_db runs after shutdown_finished, then CancelledError propagates
+        release_shutdown.set()
+        with pytest.raises(asyncio.CancelledError):
+            await exit_task
+
+        assert events == ["shutdown_finished", "dispose_db"]
+    finally:
+        await db_session.dispose_db()
+
+
+@pytest.mark.asyncio
+async def test_h5_lifespan_internally_cancelled_shutdown_does_not_loop_and_still_disposes(
+    tmp_path, test_settings, monkeypatch
+):
+    """H5: An internally cancelled shutdown_task exits the shield loop immediately, runs dispose_db, and propagates CancelledError."""
+    import app.database.session as db_session
+    import app.main as main_mod
+
+    db_file = tmp_path / "h5_lifespan_internal_cancel.db"
+    settings = _isolated_settings(test_settings, tmp_path, "h5_lifespan_internal_cancel")
+    settings = settings.model_copy(
+        update={
+            "database_url": f"sqlite+aiosqlite:///{db_file}",
+            "llm_provider": "mock",
+            "knowledge_enabled": False,
+        }
+    )
+    await db_session.dispose_db()
+    monkeypatch.setattr(db_session, "get_settings", lambda: settings)
+
+    dispose_called = False
+    orig_dispose_db = main_mod.dispose_db
+
+    async def tracked_dispose_db():
+        nonlocal dispose_called
+        dispose_called = True
+        await orig_dispose_db()
+
+    monkeypatch.setattr(main_mod, "dispose_db", tracked_dispose_db)
+
+    svc = TaskManagerService(
+        llm_client=MockLLMClient(default_response="done"),
+        workspace_service=WorkspaceService(root_dir=settings.workspaces_root),
+        settings=settings,
+    )
+
+    async def self_cancelling_shutdown(*, drain_workflows: bool = False, drain_timeout: float = 5.0):
+        current = asyncio.current_task()
+        assert current is not None
+        current.cancel()
+        await asyncio.sleep(0)
+
+    svc.shutdown = self_cancelling_shutdown  # type: ignore[method-assign]
+    app_inst = create_app(task_manager=svc)
+
+    try:
+        lifespan_ctx = app_inst.router.lifespan_context(app_inst)
+        await lifespan_ctx.__aenter__()
+
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(lifespan_ctx.__aexit__(None, None, None), timeout=2.0)
+
+        assert dispose_called is True
+    finally:
+        await db_session.dispose_db()

@@ -11,7 +11,7 @@ from app.api.routes import api_router, task_service
 from app.api.sse import sse_router
 from app.config import Settings, get_settings
 from app.database.repository import TaskRepository
-from app.database.session import get_session_factory, init_db
+from app.database.session import dispose_db, get_session_factory, init_db
 from app.models.enums import TaskStatus, WorkflowPhase
 from app.services.task_service import TaskManagerService
 
@@ -93,9 +93,43 @@ async def lifespan(app: FastAPI):
     finally:
         if startup_completed:
             logger.info("Shutting down AI Software Engineer Agent application.")
-            # Preserve active-knowledge-op draining without forcibly cancelling non-LLM/non-knowledge
-            # workflows; deployment shutdown grace periods must account for in-flight tasks.
-            await svc.shutdown(drain_workflows=False)
+            pending_cancel: Optional[asyncio.CancelledError] = None
+            shutdown_exc: Optional[BaseException] = None
+            shutdown_task = asyncio.create_task(svc.shutdown(drain_workflows=True))
+            try:
+                while True:
+                    try:
+                        await asyncio.shield(shutdown_task)
+                        break
+                    except asyncio.CancelledError as cancel_exc:
+                        if shutdown_task.cancelled():
+                            raise
+                        if pending_cancel is None:
+                            pending_cancel = cancel_exc
+                        if shutdown_task.done():
+                            shutdown_task.result()
+                            break
+            except BaseException as exc:
+                shutdown_exc = exc
+                raise
+            finally:
+                dispose_task = asyncio.create_task(dispose_db())
+                while True:
+                    try:
+                        await asyncio.shield(dispose_task)
+                        break
+                    except asyncio.CancelledError as cancel_exc:
+                        if dispose_task.cancelled():
+                            if pending_cancel is not None and shutdown_exc is None:
+                                raise pending_cancel
+                            raise
+                        if pending_cancel is None:
+                            pending_cancel = cancel_exc
+                        if dispose_task.done():
+                            dispose_task.result()
+                            break
+                if pending_cancel is not None and shutdown_exc is None:
+                    raise pending_cancel
 
 
 def create_app(

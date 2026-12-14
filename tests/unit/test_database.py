@@ -95,6 +95,7 @@ async def test_tool_call_and_approval_records(async_db_session):
         approval_id="appr-01",
         approved=True,
         reviewer_feedback="Approved for removal",
+        task_id="task-test-02",
     )
     assert resolved.status == ApprovalStatus.APPROVED.value
     assert resolved.reviewer_feedback == "Approved for removal"
@@ -867,3 +868,283 @@ async def test_legacy_approval_without_payload_hash_fails_closed_and_migration_i
             assert ok is False
     finally:
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_h2_resolve_approval_request_task_scoping_pending_guard_and_concurrency(tmp_path):
+    """H2: resolve_approval_request rejects cross-task targeting, re-resolution, and concurrent double-resolution."""
+    import asyncio
+    from app.models.db_models import ApprovalRequestModel
+
+    db_path = tmp_path / "h2_approval_scope.db"
+    engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}")
+    sf = async_sessionmaker(bind=engine, class_=AsyncSession, expire_on_commit=False)
+
+    try:
+        await init_db(engine)
+
+        async with sf() as s:
+            repo = TaskRepository(s)
+            await repo.create_task(
+                task_id="task-h2-a",
+                owner_id="alice",
+                repository_url="https://github.com/example/a",
+                user_instruction="Task A",
+                workspace_path="/tmp/ws_h2_a",
+            )
+            await repo.create_task(
+                task_id="task-h2-b",
+                owner_id="bob",
+                repository_url="https://github.com/example/b",
+                user_instruction="Task B",
+                workspace_path="/tmp/ws_h2_b",
+            )
+            await repo.create_approval_request(
+                approval_id="appr-h2-b",
+                task_id="task-h2-b",
+                action_type="tool_execution",
+                tool_name="delete_file",
+                action_payload={"file_path": "secret.py"},
+            )
+            await repo.create_approval_request(
+                approval_id="appr-h2-conc",
+                task_id="task-h2-a",
+                action_type="tool_execution",
+                tool_name="delete_file",
+                action_payload={"file_path": "conc.py"},
+            )
+
+        # 1. Task A cannot resolve Task B's approval, and Task B's approval stays PENDING
+        async with sf() as s_cross:
+            cross_res = await TaskRepository(s_cross).resolve_approval_request(
+                approval_id="appr-h2-b",
+                approved=True,
+                reviewer_feedback="cross-task attempt",
+                task_id="task-h2-a",
+            )
+            assert cross_res is None
+
+        async with sf() as s_check:
+            row_b = (
+                await s_check.execute(
+                    select(ApprovalRequestModel).where(ApprovalRequestModel.id == "appr-h2-b")
+                )
+            ).scalar_one()
+            assert row_b.status == ApprovalStatus.PENDING.value
+            assert row_b.resolved_at is None
+            assert row_b.reviewer_feedback is None
+
+        # 2. Valid resolution succeeds once, and a second resolution attempt returns None
+        async with sf() as s_valid:
+            first_res = await TaskRepository(s_valid).resolve_approval_request(
+                approval_id="appr-h2-b",
+                approved=True,
+                reviewer_feedback="legitimate",
+                task_id="task-h2-b",
+            )
+            assert first_res is not None
+            assert first_res.status == ApprovalStatus.APPROVED.value
+
+            second_res = await TaskRepository(s_valid).resolve_approval_request(
+                approval_id="appr-h2-b",
+                approved=False,
+                reviewer_feedback="cannot flip decision",
+                task_id="task-h2-b",
+            )
+            assert second_res is None
+
+        async with sf() as s_verify:
+            row_b2 = (
+                await s_verify.execute(
+                    select(ApprovalRequestModel).where(ApprovalRequestModel.id == "appr-h2-b")
+                )
+            ).scalar_one()
+            assert row_b2.status == ApprovalStatus.APPROVED.value
+            assert row_b2.reviewer_feedback == "legitimate"
+
+        # 3. Concurrent resolution attempts across two sessions allow at most one winner
+        async def _try_resolve(approved: bool, fb: str):
+            async with sf() as s_c:
+                return await TaskRepository(s_c).resolve_approval_request(
+                    approval_id="appr-h2-conc",
+                    approved=approved,
+                    reviewer_feedback=fb,
+                    task_id="task-h2-a",
+                )
+
+        c1, c2 = await asyncio.gather(
+            _try_resolve(True, "winner-1"),
+            _try_resolve(False, "winner-2"),
+        )
+        winners = [r for r in (c1, c2) if r is not None]
+        assert len(winners) == 1
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_h5_sqlite_pragmas_and_concurrent_writes(tmp_path, monkeypatch):
+    """H5: File-backed SQLite enables WAL, busy_timeout, foreign_keys, and handles concurrent writes."""
+    import asyncio
+    from sqlalchemy import text
+    from app.config.settings import Settings
+    import app.database.session as db_session
+
+    db_file = tmp_path / "h5_pragmas.db"
+    settings = Settings(app_env="testing", database_url=f"sqlite+aiosqlite:///{db_file}")
+    await db_session.dispose_db()
+    monkeypatch.setattr(db_session, "get_settings", lambda: settings)
+
+    try:
+        engine = db_session.get_engine()
+        await db_session.init_db(engine)
+        sf = db_session.get_session_factory()
+
+        async with sf() as s:
+            jm = (await s.execute(text("PRAGMA journal_mode"))).scalar_one()
+            bt = (await s.execute(text("PRAGMA busy_timeout"))).scalar_one()
+            fk = (await s.execute(text("PRAGMA foreign_keys"))).scalar_one()
+            sync_mode = (await s.execute(text("PRAGMA synchronous"))).scalar_one()
+            assert str(jm).lower() == "wal"
+            assert int(bt) == db_session.DEFAULT_SQLITE_BUSY_TIMEOUT_MS
+            assert int(fk) == 1
+            assert int(sync_mode) == 1  # NORMAL
+
+        async def _write_task(idx: int):
+            async with sf() as ws_sess:
+                repo = TaskRepository(ws_sess)
+                tid = f"task-h5-conc-{idx}"
+                await repo.create_task(
+                    task_id=tid,
+                    owner_id="owner-h5",
+                    repository_url="https://github.com/org/repo.git",
+                    user_instruction=f"Task {idx}",
+                    workspace_path=str(tmp_path / tid),
+                )
+                await repo.record_tool_call(
+                    task_id=tid,
+                    call_id=f"call-h5-{idx}",
+                    tool_name="read_file",
+                    input_args={"file_path": "a.py"},
+                )
+
+        await asyncio.gather(*[_write_task(i) for i in range(10)])
+    finally:
+        await db_session.dispose_db()
+
+
+@pytest.mark.asyncio
+async def test_h5_dispose_db_reinitialization_and_rollback_on_cancel(tmp_path, monkeypatch):
+    """H5: dispose_db() blocks new sessions during disposal, allows reinit, and get_db_session rolls back on cancel."""
+    import asyncio
+    from app.config.settings import Settings
+    from app.models.db_models import TaskModel
+    import app.database.session as db_session
+
+    db_file = tmp_path / "h5_lifecycle.db"
+    settings = Settings(app_env="testing", database_url=f"sqlite+aiosqlite:///{db_file}")
+    await db_session.dispose_db()
+    monkeypatch.setattr(db_session, "get_settings", lambda: settings)
+
+    try:
+        await db_session.init_db()
+        engine1 = db_session.get_engine()
+        orig_dispose = engine1.dispose
+        dispose_entered = asyncio.Event()
+        release_dispose = asyncio.Event()
+
+        async def gated_dispose(self_eng):
+            dispose_entered.set()
+            await release_dispose.wait()
+            await orig_dispose()
+
+        monkeypatch.setattr(type(engine1), "dispose", gated_dispose)
+
+        dispose_task = asyncio.create_task(db_session.dispose_db())
+        await dispose_entered.wait()
+
+        with pytest.raises(RuntimeError, match="disposal is in progress"):
+            db_session.get_engine()
+        with pytest.raises(RuntimeError, match="disposal is in progress"):
+            db_session.get_session_factory()
+
+        release_dispose.set()
+        await dispose_task
+
+        # Reinitialize cleanly after disposal
+        engine2 = db_session.get_engine()
+        assert engine2 is not engine1
+
+        # get_db_session rolls back on asyncio.CancelledError
+        gen = db_session.get_db_session()
+        sess = await gen.__anext__()
+        sess.add(
+            TaskModel(
+                id="task-h5-cancel-rb",
+                owner_id="owner-h5",
+                repository_url="https://github.com/org/repo.git",
+                user_instruction="Should rollback",
+                working_branch="agent-fix/rb",
+                workspace_path=str(tmp_path / "rb"),
+            )
+        )
+        await sess.flush()
+        with pytest.raises(asyncio.CancelledError):
+            await gen.athrow(asyncio.CancelledError())
+
+        sf = db_session.get_session_factory()
+        async with sf() as check_s:
+            row = await TaskRepository(check_s).get_task("task-h5-cancel-rb")
+            assert row is None
+    finally:
+        await db_session.dispose_db()
+
+
+@pytest.mark.asyncio
+async def test_h5_concurrent_dispose_db_calls_block_recreation_until_all_complete(tmp_path, monkeypatch):
+    """H5: Two concurrent dispose_db() calls serialize disposal and block engine recreation until finished."""
+    import asyncio
+    from app.config.settings import Settings
+    import app.database.session as db_session
+
+    db_file = tmp_path / "h5_conc_dispose.db"
+    settings = Settings(app_env="testing", database_url=f"sqlite+aiosqlite:///{db_file}")
+    await db_session.dispose_db()
+    monkeypatch.setattr(db_session, "get_settings", lambda: settings)
+
+    try:
+        await db_session.init_db()
+        engine1 = db_session.get_engine()
+        orig_dispose = engine1.dispose
+        dispose_entered = asyncio.Event()
+        release_dispose = asyncio.Event()
+        dispose_calls = 0
+
+        async def gated_dispose(self_eng):
+            nonlocal dispose_calls
+            dispose_calls += 1
+            dispose_entered.set()
+            await release_dispose.wait()
+            await orig_dispose()
+
+        monkeypatch.setattr(type(engine1), "dispose", gated_dispose)
+
+        d1 = asyncio.create_task(db_session.dispose_db())
+        await dispose_entered.wait()
+        d2 = asyncio.create_task(db_session.dispose_db())
+        await asyncio.sleep(0)  # Let d2 join _dispose_task
+
+        # Neither d1 nor d2 has completed, so engine recreation must still be blocked
+        with pytest.raises(RuntimeError, match="disposal is in progress"):
+            db_session.get_engine()
+        with pytest.raises(RuntimeError, match="disposal is in progress"):
+            db_session.get_session_factory()
+
+        release_dispose.set()
+        await asyncio.gather(d1, d2)
+        assert dispose_calls == 1
+
+        engine2 = db_session.get_engine()
+        assert engine2 is not engine1
+    finally:
+        await db_session.dispose_db()

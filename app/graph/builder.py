@@ -78,8 +78,23 @@ def build_agent_graph(
     workflow.add_node("commit", _commit_node)
     workflow.add_node("pull_request", _pull_request_node)
 
-    # 2. Add Fixed Edges
-    workflow.add_edge(START, "repository_analysis")
+    # 2. Add Entry Routing & Fixed Edges (resumed tasks enter directly at pull_request or coding)
+    def _route_entry(state: GraphState) -> str:
+        if state.get("is_resumption") and state.get("pull_request_approved") is not None:
+            return "pull_request"
+        if state.get("is_resumption") and isinstance(state.get("plan"), dict) and bool(state.get("plan")):
+            return "coding"
+        return "repository_analysis"
+
+    workflow.add_conditional_edges(
+        START,
+        _route_entry,
+        {
+            "repository_analysis": "repository_analysis",
+            "coding": "coding",
+            "pull_request": "pull_request",
+        },
+    )
     workflow.add_edge("repository_analysis", "planning")
     workflow.add_edge("planning", "coding")
 

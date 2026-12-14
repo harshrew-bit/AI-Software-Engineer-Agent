@@ -397,7 +397,7 @@ async def test_approval_binding_single_use_and_concurrency_replay(tmp_path, asyn
     assert row1.payload_hash is not None
 
     # 2. Approve appr_id_1 for f1.py
-    await repo.resolve_approval_request(appr_id_1, approved=True)
+    await repo.resolve_approval_request(appr_id_1, approved=True, task_id="task-replay")
 
     # Tampered payload (f2.py instead of f1.py) must be rejected and NOT consume appr_id_1
     tampered = await registry.dispatch(
@@ -652,7 +652,7 @@ async def test_create_file_toctou_race_and_approved_overwrite(tmp_path, async_db
     )
     assert pending.requires_approval is True
     appr_id = pending.metadata["approval_id"]
-    await repo.resolve_approval_request(appr_id, approved=True)
+    await repo.resolve_approval_request(appr_id, approved=True, task_id="task-toctou")
 
     ok_res = await registry.dispatch(
         "create_file",
@@ -711,3 +711,136 @@ async def test_modify_and_delete_tools_reject_symlink_targets_and_parent_races(t
     assert outside_file.read_text(encoding="utf-8") == "SECRET_DATA\n"
     assert inside_real.read_text(encoding="utf-8") == "INSIDE_DATA\n"
     assert (ws / "link_in.txt").is_symlink()
+
+
+@pytest.mark.asyncio
+async def test_h6_tool_registry_dispatch_enforces_allowed_categories(tmp_path, async_db_session):
+    """H6: ToolRegistry.dispatch() rejects disallowed categories before validation, approval, or execution."""
+    from app.config.settings import Settings
+    from app.database.repository import TaskRepository
+    from app.models.enums import ToolCategory
+    from app.repository.git_manager import GitWorkspaceManager
+    from app.sandbox.local import LocalSubprocessSandbox
+    from app.tools.base import ToolExecutionContext
+    from app.tools.registry import create_default_tool_registry
+
+    ws = tmp_path / "workspaces" / "h6_cat"
+    settings = Settings(app_env="testing", workspaces_root=tmp_path / "workspaces")
+    gm = GitWorkspaceManager(task_id="task-h6-cat", workspace_path=ws, settings=settings)
+    gm.init_local_empty_repo()
+    (ws / "README.md").write_text("hello\n", encoding="utf-8")
+
+    repo = TaskRepository(async_db_session)
+    await repo.create_task(
+        task_id="task-h6-cat",
+        owner_id="owner-h6",
+        repository_url="https://github.com/org/repo.git",
+        user_instruction="Category check",
+        workspace_path=str(ws),
+    )
+
+    ctx = ToolExecutionContext(
+        task_id="task-h6-cat",
+        workspace_path=ws,
+        git_manager=gm,
+        sandbox=LocalSubprocessSandbox(workspace_path=ws),
+        settings=settings,
+        repository=repo,
+    )
+    registry = create_default_tool_registry()
+
+    # Disallowed KNOWLEDGE tool with invalid args must fail on category BEFORE schema validation
+    res_blocked = await registry.dispatch(
+        "find_symbols",
+        {"unexpected_arg": 123},
+        ctx,
+        allowed_categories={ToolCategory.REPOSITORY, ToolCategory.EDITING},
+    )
+    assert res_blocked.success is False
+    assert "not permitted in the current execution phase" in (res_blocked.error or "")
+
+    # Disallowed dangerous tool must not create an approval request
+    res_dangerous_blocked = await registry.dispatch(
+        "delete_file",
+        {"file_path": "README.md"},
+        ctx,
+        allowed_categories={ToolCategory.REPOSITORY},
+    )
+    assert res_dangerous_blocked.success is False
+    assert res_dangerous_blocked.requires_approval is False
+    assert "not permitted in the current execution phase" in (res_dangerous_blocked.error or "")
+    task_row = await repo.get_task("task-h6-cat", include_relations=True)
+    assert task_row is not None and len(task_row.approval_requests) == 0
+
+    # Allowed REPO tool succeeds
+    res_ok = await registry.dispatch(
+        "read_file",
+        {"file_path": "README.md"},
+        ctx,
+        allowed_categories={ToolCategory.REPOSITORY},
+    )
+    assert res_ok.success is True
+    assert "hello" in (res_ok.output or "")
+
+
+@pytest.mark.asyncio
+async def test_h6_coding_node_blocks_knowledge_tool_when_knowledge_excluded(tmp_path, monkeypatch):
+    """H6: coding_node enforces non-KNOWLEDGE allowed_categories when no knowledge snapshot is active."""
+    from app.config.settings import Settings
+    from app.graph.nodes import WorkflowContext, coding_node
+    from app.llm.base import LLMResponse, ToolCallRequest
+    from app.llm.mock import MockLLMClient
+    from app.repository.git_manager import GitWorkspaceManager
+    from app.tools.registry import create_default_tool_registry
+
+    ws = tmp_path / "workspaces" / "h6_coding_cat"
+    settings = Settings(
+        app_env="testing",
+        workspaces_root=tmp_path / "workspaces",
+        knowledge_enabled=False,
+        allow_local_sandbox_fallback=False,
+    )
+    gm = GitWorkspaceManager(task_id="task-h6-coding-cat", workspace_path=ws, settings=settings)
+    gm.init_local_empty_repo()
+    monkeypatch.setattr("app.repository.git_manager.get_settings", lambda: settings)
+
+    class FakeSandbox:
+        async def run_command(self, *a, **kw):
+            raise AssertionError("unused")
+        async def cleanup(self):
+            pass
+
+    monkeypatch.setattr("app.graph.nodes.get_sandbox", lambda **kw: FakeSandbox())
+
+    mock_llm = MockLLMClient()
+    mock_llm.add_canned_response(
+        LLMResponse(
+            content="Call hidden knowledge tool",
+            tool_calls=[
+                ToolCallRequest(
+                    id="call_hidden_k",
+                    name="find_symbols",
+                    arguments={"query": "foo"},
+                )
+            ],
+        )
+    )
+    mock_llm.add_canned_response(LLMResponse(content="Done", tool_calls=[]))
+
+    ctx = WorkflowContext(
+        llm_client=mock_llm,
+        tool_registry=create_default_tool_registry(),
+        settings=settings,
+    )
+    out = await coding_node(
+        {
+            "task_id": "task-h6-coding-cat",
+            "workspace_path": str(ws),
+            "user_instruction": "Test",
+            "plan": {"objective": "x", "steps": []},
+        },
+        ctx,
+    )
+    assert len(out["tool_history"]) == 1
+    assert out["tool_history"][0]["success"] is False
+    assert "not permitted in the current execution phase" in (out["tool_history"][0]["error"] or "")

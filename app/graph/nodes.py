@@ -3,8 +3,9 @@
 import asyncio
 import logging
 import shlex
+import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Literal, Optional, Set, Tuple
+from typing import Any, Dict, Iterable, List, Literal, Optional, Set, Tuple
 
 from app.agents.prompts import (
     CODER_SYSTEM_PROMPT,
@@ -24,7 +25,7 @@ from app.knowledge.service import (
     RepositoryKnowledgeAnalysis,
     _bound_context_text,
 )
-from app.llm.base import BaseLLMClient, LLMMessage
+from app.llm.base import BaseLLMClient, LLMMessage, ToolCallRequest
 from app.models.enums import TaskStatus, ToolCategory, WorkflowPhase
 from app.models.state import AgentPlan, PlanStep
 from app.models.task import TaskEvent
@@ -104,6 +105,7 @@ async def _legacy_repository_analysis(
         "list_files",
         {"directory": ".", "recursive": True},
         tool_context,
+        allowed_categories={ToolCategory.REPOSITORY},
     )
     file_list = list_res.output.splitlines() if list_res.success and list_res.output else []
 
@@ -186,8 +188,29 @@ async def repository_analysis_node(state: GraphState, context: WorkflowContext) 
     logger.info(f"[{task_id}] Running Repository Analysis Node")
     workspace_path = Path(state["workspace_path"])
     git_manager = GitWorkspaceManager(task_id=task_id, workspace_path=workspace_path)
-    sandbox = get_sandbox(workspace_path=workspace_path)
+    sandbox = await asyncio.to_thread(get_sandbox, workspace_path=workspace_path)
+    try:
+        return await _repository_analysis_node_inner(
+            state=state,
+            context=context,
+            task_id=task_id,
+            workspace_path=workspace_path,
+            git_manager=git_manager,
+            sandbox=sandbox,
+        )
+    finally:
+        await _cleanup_sandbox_safely(sandbox, task_id=task_id)
 
+
+async def _repository_analysis_node_inner(
+    *,
+    state: GraphState,
+    context: WorkflowContext,
+    task_id: str,
+    workspace_path: Path,
+    git_manager: GitWorkspaceManager,
+    sandbox: Any,
+) -> GraphState:
     tool_context = ToolExecutionContext(
         task_id=task_id,
         workspace_path=workspace_path,
@@ -575,6 +598,121 @@ async def planning_node(state: GraphState, context: WorkflowContext) -> GraphSta
     }
 
 
+async def _execute_tool_calls_batch(
+    tool_calls: List[ToolCallRequest],
+    *,
+    task_id: str,
+    context: WorkflowContext,
+    tool_context: ToolExecutionContext,
+    tool_history: List[Dict[str, Any]],
+    modified_files: Set[str],
+    kstate: Optional[CodingKnowledgeState],
+    round_tool_messages: List[LLMMessage],
+    allowed_categories: Optional[Iterable[ToolCategory]] = None,
+) -> Tuple[Optional[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Execute a batch of tool calls in order, pausing on first approval gate and returning remaining calls."""
+    for idx, tool_call in enumerate(tool_calls):
+        logger.info(f"[{task_id}] Executing tool '{tool_call.name}' with args {tool_call.arguments}")
+
+        tool_res = await context.tool_registry.dispatch(
+            tool_name=tool_call.name,
+            arguments=tool_call.arguments,
+            context=tool_context,
+            allowed_categories=allowed_categories,
+        )
+
+        tool_history.append(tool_res.model_dump())
+
+        await global_event_bus.publish(
+            task_id,
+            TaskEvent(
+                task_id=task_id,
+                event_type="tool_execution",
+                phase=WorkflowPhase.CODING,
+                message=f"Executed {tool_call.name} (success={tool_res.success})",
+                data={
+                    "tool_name": tool_call.name,
+                    "success": tool_res.success,
+                    "requires_approval": tool_res.requires_approval,
+                    "execution_time_ms": tool_res.execution_time_ms,
+                },
+            ),
+        )
+
+        if tool_res.requires_approval:
+            logger.warning(f"[{task_id}] Action '{tool_call.name}' paused for human approval.")
+            resolved_approval_id = (
+                (tool_res.metadata or {}).get("approval_id")
+                or f"appr_{task_id}_{tool_call.name}"
+            )
+            pending_approval: Dict[str, Any] = {
+                "approval_id": resolved_approval_id,
+                "action_type": "tool_execution",
+                "tool_name": tool_call.name,
+                "tool_call_id": tool_call.id,
+                "action_payload": tool_call.arguments,
+                "payload": tool_call.arguments,
+                "reason": f"Action '{tool_call.name}' requires human approval before execution.",
+                "status": "pending",
+            }
+            await global_event_bus.publish(
+                task_id,
+                TaskEvent(
+                    task_id=task_id,
+                    event_type="approval_required",
+                    phase=WorkflowPhase.CODING,
+                    message=f"Human approval required for action: {tool_call.name}",
+                    data=pending_approval,
+                ),
+            )
+            remaining = [
+                {"id": tc.id, "name": tc.name, "arguments": dict(tc.arguments)}
+                for tc in tool_calls[idx + 1 :]
+            ]
+            return pending_approval, remaining
+
+        if tool_call.name in ("create_file", "modify_file", "delete_file"):
+            target_f = tool_call.arguments.get("file_path")
+            if target_f:
+                modified_files.add(target_f)
+
+        if kstate is not None:
+            effect = _classify_tool_workspace_effect(tool_call.name, tool_call.arguments)
+            if effect is not None:
+                kstate.workspace_hint = effect
+                if tool_res.success:
+                    kstate.refresh_blocked = False
+
+        if tool_res.success:
+            result_str = tool_res.output if tool_res.output else "Tool executed successfully."
+        else:
+            result_str = f"Error executing {tool_call.name}: {tool_res.error}"
+
+        round_tool_messages.append(
+            LLMMessage(
+                role="tool",
+                content=result_str,
+                name=tool_call.name,
+                tool_call_id=tool_call.id,
+            )
+        )
+
+    return None, []
+
+
+async def _cleanup_sandbox_safely(sandbox: Any, *, task_id: str) -> None:
+    """Clean up sandbox resources without masking the primary node exception or CancelledError."""
+    if sandbox is None:
+        return
+    try:
+        await sandbox.cleanup()
+    except asyncio.CancelledError:
+        # Preserve caller cancellation while allowing any shielded cleanup task to finish.
+        raise
+    except Exception as exc:
+        logger.warning(f"[{task_id}] Sandbox cleanup failed: {exc}", exc_info=True)
+
+
 # --- Node 3: Coding (Agentic Multi-Turn Tool Execution Loop) ---
 async def coding_node(state: GraphState, context: WorkflowContext) -> GraphState:
     """Apply file creations, modifications, and shell operations via iterative agentic tool loop."""
@@ -583,16 +721,62 @@ async def coding_node(state: GraphState, context: WorkflowContext) -> GraphState
     logger.info(f"[{task_id}] Running Coding Node (Attempt #{retry_num + 1})")
     workspace_path = Path(state["workspace_path"])
     git_manager = GitWorkspaceManager(task_id=task_id, workspace_path=workspace_path)
-    sandbox = get_sandbox(workspace_path=workspace_path)
+    sandbox = await asyncio.to_thread(get_sandbox, workspace_path=workspace_path)
+    try:
+        return await _coding_node_inner(
+            state=state,
+            context=context,
+            task_id=task_id,
+            retry_num=retry_num,
+            workspace_path=workspace_path,
+            git_manager=git_manager,
+            sandbox=sandbox,
+        )
+    finally:
+        await _cleanup_sandbox_safely(sandbox, task_id=task_id)
+
+
+async def _coding_node_inner(
+    *,
+    state: GraphState,
+    context: WorkflowContext,
+    task_id: str,
+    retry_num: int,
+    workspace_path: Path,
+    git_manager: GitWorkspaceManager,
+    sandbox: Any,
+) -> GraphState:
+
+    resumed_snapshot_id = state.get("knowledge_snapshot_id")
+    resumed_fingerprint = state.get("knowledge_content_fingerprint")
+    knowledge_enabled = getattr(context.settings, "knowledge_enabled", False) is True
+
+    # On approval resumption, verify knowledge snapshot freshness without rerunning planning or resetting budgets.
+    if state.get("is_resumption") and knowledge_enabled and context.knowledge_service is not None:
+        try:
+            analysis = await context.knowledge_service.analyze_repository(
+                workspace_path,
+                task_id=task_id,
+                expected_snapshot_id=resumed_snapshot_id,
+            )
+            resumed_snapshot_id = analysis.metadata.snapshot_id
+            resumed_fingerprint = analysis.metadata.content_fingerprint
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning(
+                f"[{task_id}] Knowledge freshness verification on resume failed; "
+                f"continuing with existing snapshot '{resumed_snapshot_id}': {exc}",
+                exc_info=True,
+            )
 
     active_snap_id = _resolve_active_snapshot_id(
         context.settings,
         context.knowledge_service,
-        state.get("knowledge_snapshot_id"),
+        resumed_snapshot_id,
     )
     kstate: Optional[CodingKnowledgeState] = None
     if active_snap_id is not None:
-        raw_fp = state.get("knowledge_content_fingerprint")
         raw_max = getattr(context.settings, "knowledge_max_coding_refreshes", 3)
         try:
             max_coding_refreshes = max(0, int(raw_max))
@@ -601,7 +785,9 @@ async def coding_node(state: GraphState, context: WorkflowContext) -> GraphState
         kstate = CodingKnowledgeState(
             snapshot_id=active_snap_id,
             content_fingerprint=(
-                raw_fp.strip() if isinstance(raw_fp, str) and raw_fp.strip() else None
+                resumed_fingerprint.strip()
+                if isinstance(resumed_fingerprint, str) and resumed_fingerprint.strip()
+                else None
             ),
             workspace_hint="clean",
             coding_refreshes_used=max(0, int(state.get("knowledge_coding_refreshes_used") or 0)),
@@ -642,128 +828,99 @@ async def coding_node(state: GraphState, context: WorkflowContext) -> GraphState
         coder_prompt += f"DEBUGGER GUIDANCE & REQUIRED FIX:\n{debug_guidance}\n\n"
 
     if active_snap_id is not None:
+        allowed_categories: Set[ToolCategory] = set(ToolCategory)
         tool_defs = context.tool_registry.get_tool_definitions(
             include_categories=list(ToolCategory)
         )
     else:
+        allowed_categories = {cat for cat in ToolCategory if cat != ToolCategory.KNOWLEDGE}
         tool_defs = context.tool_registry.get_tool_definitions()
     tool_history = list(state.get("tool_history", []))
     modified_files: Set[str] = set(state.get("modified_files", []))
     pending_approval: Optional[Dict[str, Any]] = None
 
-    current_turn_messages: List[LLMMessage] = [LLMMessage(role="user", content=coder_prompt)]
-    last_interaction_id: Optional[str] = None
+    last_interaction_id: Optional[str] = state.get("coding_last_interaction_id")
+    pending_messages_raw = list(state.get("coding_pending_messages") or [])
+    resumed_tool_messages: List[LLMMessage] = [
+        LLMMessage.model_validate(m) for m in pending_messages_raw
+    ]
+    unprocessed_raw = list(state.get("coding_unprocessed_tool_calls") or [])
+    unprocessed_calls: List[ToolCallRequest] = [
+        ToolCallRequest.model_validate(tc) for tc in unprocessed_raw
+    ]
+    round_offset = max(0, int(state.get("coding_round_offset") or 0))
     max_tool_rounds = 10
 
-    for round_idx in range(max_tool_rounds):
-        logger.info(f"[{task_id}] Coding round {round_idx + 1}/{max_tool_rounds}")
-        response = await context.llm_client.generate(
-            messages=current_turn_messages,
-            system_instruction=CODER_SYSTEM_PROMPT if not last_interaction_id else None,
-            tools=tool_defs,
-            previous_interaction_id=last_interaction_id,
+    saved_pending_messages: List[Dict[str, Any]] = []
+    saved_unprocessed_calls: List[Dict[str, Any]] = []
+    saved_round_offset = round_offset
+
+    if unprocessed_calls:
+        pending_approval, saved_unprocessed_calls = await _execute_tool_calls_batch(
+            unprocessed_calls,
+            task_id=task_id,
+            context=context,
+            tool_context=tool_context,
+            tool_history=tool_history,
+            modified_files=modified_files,
+            kstate=kstate,
+            round_tool_messages=resumed_tool_messages,
+            allowed_categories=allowed_categories,
         )
+        if pending_approval:
+            saved_pending_messages = [m.model_dump() for m in resumed_tool_messages]
 
-        last_interaction_id = response.interaction_id
+    if not pending_approval:
+        if last_interaction_id and resumed_tool_messages:
+            current_turn_messages: List[LLMMessage] = resumed_tool_messages
+        else:
+            if resumed_tool_messages:
+                resumed_summary = "\n".join(
+                    f"- {m.name or 'tool'} ({m.tool_call_id or 'resumed'}): {m.content}"
+                    for m in resumed_tool_messages
+                )
+                coder_prompt += f"PREVIOUS TOOL RESULTS:\n{resumed_summary}\n\n"
+            current_turn_messages = [LLMMessage(role="user", content=coder_prompt)]
 
-        if not response.has_tool_calls:
-            logger.info(f"[{task_id}] Model finished coding turn without additional tool calls.")
-            break
-
-        round_tool_messages: List[LLMMessage] = []
-
-        # Execute each requested tool call through ToolRegistry (which performs safety checks & DB auditing)
-        for tool_call in response.tool_calls:
-            logger.info(f"[{task_id}] Executing tool '{tool_call.name}' with args {tool_call.arguments}")
-
-            tool_res = await context.tool_registry.dispatch(
-                tool_name=tool_call.name,
-                arguments=tool_call.arguments,
-                context=tool_context,
+        for round_idx in range(round_offset, max_tool_rounds):
+            logger.info(f"[{task_id}] Coding round {round_idx + 1}/{max_tool_rounds}")
+            response = await context.llm_client.generate(
+                messages=current_turn_messages,
+                system_instruction=CODER_SYSTEM_PROMPT if not last_interaction_id else None,
+                tools=tool_defs,
+                previous_interaction_id=last_interaction_id,
             )
 
-            tool_history.append(tool_res.model_dump())
+            if response.interaction_id is not None:
+                last_interaction_id = response.interaction_id
 
-            await global_event_bus.publish(
-                task_id,
-                TaskEvent(
-                    task_id=task_id,
-                    event_type="tool_execution",
-                    phase=WorkflowPhase.CODING,
-                    message=f"Executed {tool_call.name} (success={tool_res.success})",
-                    data={
-                        "tool_name": tool_call.name,
-                        "success": tool_res.success,
-                        "requires_approval": tool_res.requires_approval,
-                        "execution_time_ms": tool_res.execution_time_ms,
-                    },
-                ),
-            )
-
-            # Check if intercepted by safety gate
-            if tool_res.requires_approval:
-                logger.warning(f"[{task_id}] Action '{tool_call.name}' paused for human approval.")
-                resolved_approval_id = (
-                    (tool_res.metadata or {}).get("approval_id")
-                    or f"appr_{task_id}_{tool_call.name}"
-                )
-                pending_approval = {
-                    "approval_id": resolved_approval_id,
-                    "action_type": "tool_execution",
-                    "tool_name": tool_call.name,
-                    "action_payload": tool_call.arguments,
-                    "payload": tool_call.arguments,
-                    "reason": f"Action '{tool_call.name}' requires human approval before execution.",
-                    "status": "pending",
-                }
-                await global_event_bus.publish(
-                    task_id,
-                    TaskEvent(
-                        task_id=task_id,
-                        event_type="approval_required",
-                        phase=WorkflowPhase.CODING,
-                        message=f"Human approval required for action: {tool_call.name}",
-                        data=pending_approval,
-                    ),
-                )
+            if not response.has_tool_calls:
+                logger.info(f"[{task_id}] Model finished coding turn without additional tool calls.")
                 break
 
-            # Track modified files and conservative workspace mutation hints
-            if tool_call.name in ("create_file", "modify_file", "delete_file"):
-                target_f = tool_call.arguments.get("file_path")
-                if target_f:
-                    modified_files.add(target_f)
-
-            if kstate is not None:
-                effect = _classify_tool_workspace_effect(tool_call.name, tool_call.arguments)
-                if effect is not None:
-                    kstate.workspace_hint = effect
-                    if tool_res.success:
-                        kstate.refresh_blocked = False
-
-            # Send function output or error back to the model
-            if tool_res.success:
-                result_str = tool_res.output if tool_res.output else "Tool executed successfully."
-            else:
-                result_str = f"Error executing {tool_call.name}: {tool_res.error}"
-
-            round_tool_messages.append(
-                LLMMessage(
-                    role="tool",
-                    content=result_str,
-                    name=tool_call.name,
-                    tool_call_id=tool_call.id,
-                )
+            round_tool_messages: List[LLMMessage] = []
+            pending_approval, saved_unprocessed_calls = await _execute_tool_calls_batch(
+                response.tool_calls,
+                task_id=task_id,
+                context=context,
+                tool_context=tool_context,
+                tool_history=tool_history,
+                modified_files=modified_files,
+                kstate=kstate,
+                round_tool_messages=round_tool_messages,
+                allowed_categories=allowed_categories,
             )
 
-        if pending_approval:
-            break
+            if pending_approval:
+                saved_pending_messages = [m.model_dump() for m in round_tool_messages]
+                saved_round_offset = round_idx + 1
+                break
 
-        current_turn_messages = round_tool_messages
+            current_turn_messages = round_tool_messages
 
     # Inspect git status for all modified and untracked files
     try:
-        status = git_manager.get_status()
+        status = await git_manager.aget_status()
         for f in status.get("modified", []) + status.get("untracked", []):
             modified_files.add(f)
     except Exception as e:
@@ -772,9 +929,14 @@ async def coding_node(state: GraphState, context: WorkflowContext) -> GraphState
     result_state: GraphState = {
         **state,
         "current_phase": WorkflowPhase.CODING.value,
+        "is_resumption": False,
         "tool_history": tool_history,
         "modified_files": sorted(list(modified_files)),
         "pending_approval": pending_approval,
+        "coding_last_interaction_id": last_interaction_id if pending_approval else None,
+        "coding_pending_messages": saved_pending_messages if pending_approval else [],
+        "coding_unprocessed_tool_calls": saved_unprocessed_calls if pending_approval else [],
+        "coding_round_offset": saved_round_offset if pending_approval else 0,
     }
     if kstate is not None:
         if isinstance(kstate.snapshot_id, str) and kstate.snapshot_id.strip():
@@ -797,65 +959,68 @@ async def testing_node(state: GraphState, context: WorkflowContext) -> GraphStat
     logger.info(f"[{task_id}] Running Testing Node")
     workspace_path = Path(state["workspace_path"])
     git_manager = GitWorkspaceManager(task_id=task_id, workspace_path=workspace_path)
-    sandbox = get_sandbox(workspace_path=workspace_path)
-
-    tool_context = ToolExecutionContext(
-        task_id=task_id,
-        workspace_path=workspace_path,
-        git_manager=git_manager,
-        sandbox=sandbox,
-        settings=context.settings,
-        repository=context.repository,
-    )
-
-    test_cmd = state.get("detected_test_command") or "pytest -v"
-
-    await global_event_bus.publish(
-        task_id,
-        TaskEvent(
+    sandbox = await asyncio.to_thread(get_sandbox, workspace_path=workspace_path)
+    try:
+        tool_context = ToolExecutionContext(
             task_id=task_id,
-            event_type="testing",
-            phase=WorkflowPhase.TESTING,
-            message=f"Running tests in sandbox: '{test_cmd}'...",
-        ),
-    )
+            workspace_path=workspace_path,
+            git_manager=git_manager,
+            sandbox=sandbox,
+            settings=context.settings,
+            repository=context.repository,
+        )
 
-    test_res = await context.tool_registry.dispatch(
-        "run_tests",
-        {"test_command": test_cmd},
-        tool_context,
-    )
+        test_cmd = state.get("detected_test_command") or "pytest -v"
 
-    test_passed = test_res.success
-    test_results = list(state.get("test_results", []))
-    test_results.append({
-        "command": test_cmd,
-        "is_success": test_passed,
-        "passed": test_passed,
-        "output": test_res.output or test_res.error or "",
-        "stdout": test_res.output or "",
-        "stderr": test_res.error or "",
-        "exit_code": test_res.exit_code,
-        "metadata": test_res.metadata,
-    })
+        await global_event_bus.publish(
+            task_id,
+            TaskEvent(
+                task_id=task_id,
+                event_type="testing",
+                phase=WorkflowPhase.TESTING,
+                message=f"Running tests in sandbox: '{test_cmd}'...",
+            ),
+        )
 
-    await global_event_bus.publish(
-        task_id,
-        TaskEvent(
-            task_id=task_id,
-            event_type="testing_completed",
-            phase=WorkflowPhase.TESTING,
-            message=f"Tests completed: {'PASSED' if test_passed else 'FAILED'}",
-            data={"passed": test_passed, "exit_code": test_res.exit_code},
-        ),
-    )
+        test_res = await context.tool_registry.dispatch(
+            "run_tests",
+            {"test_command": test_cmd},
+            tool_context,
+            allowed_categories={ToolCategory.EXECUTION},
+        )
 
-    return {
-        **state,
-        "current_phase": WorkflowPhase.TESTING.value,
-        "latest_test_passed": test_passed,
-        "test_results": test_results,
-    }
+        test_passed = test_res.success
+        test_results = list(state.get("test_results", []))
+        test_results.append({
+            "command": test_cmd,
+            "is_success": test_passed,
+            "passed": test_passed,
+            "output": test_res.output or test_res.error or "",
+            "stdout": test_res.output or "",
+            "stderr": test_res.error or "",
+            "exit_code": test_res.exit_code,
+            "metadata": test_res.metadata,
+        })
+
+        await global_event_bus.publish(
+            task_id,
+            TaskEvent(
+                task_id=task_id,
+                event_type="testing_completed",
+                phase=WorkflowPhase.TESTING,
+                message=f"Tests completed: {'PASSED' if test_passed else 'FAILED'}",
+                data={"passed": test_passed, "exit_code": test_res.exit_code},
+            ),
+        )
+
+        return {
+            **state,
+            "current_phase": WorkflowPhase.TESTING.value,
+            "latest_test_passed": test_passed,
+            "test_results": test_results,
+        }
+    finally:
+        await _cleanup_sandbox_safely(sandbox, task_id=task_id)
 
 
 # --- Node 5: Debugging ---
@@ -943,7 +1108,7 @@ async def review_node(state: GraphState, context: WorkflowContext) -> GraphState
         ),
     )
 
-    diff_text = git_manager.get_diff(against_branch=state.get("base_branch", "main"))
+    diff_text = await git_manager.aget_diff(against_branch=state.get("base_branch", "main"))
 
     enrichment_block, enrichment_updates = await _gather_targeted_enrichment(
         state, context, node_label="review"
@@ -1000,7 +1165,7 @@ async def commit_node(state: GraphState, context: WorkflowContext) -> GraphState
     )
 
     commit_msg = state.get("commit_message") or f"feat: {state['user_instruction']}"
-    commit_sha = git_manager.commit(message=commit_msg)
+    commit_sha = await git_manager.acommit(message=commit_msg)
 
     await global_event_bus.publish(
         task_id,
@@ -1039,10 +1204,86 @@ async def pull_request_node(state: GraphState, context: WorkflowContext) -> Grap
 
     is_github_repo = repo_url.startswith("http://") or repo_url.startswith("https://") or repo_url.startswith("git@")
     is_dry_run = not bool(context.settings.github_token) or not is_github_repo
+
+    if state.get("pull_request_approved") is False:
+        logger.info(f"[{task_id}] Remote push and Pull Request creation skipped due to human rejection.")
+        return {
+            **state,
+            "current_phase": WorkflowPhase.PULL_REQUEST.value,
+            "pending_approval": None,
+            "pull_request_url": None,
+        }
+
+    if (
+        not is_dry_run
+        and getattr(context.settings, "require_human_approval_for_destructive_actions", True)
+        and state.get("pull_request_approved") is not True
+    ):
+        if context.repository is None:
+            raise RuntimeError(
+                f"Cannot request human approval for pull_request on task '{task_id}': "
+                "WorkflowContext.repository is required to persist approval requests."
+            )
+
+        from app.database.repository import canonical_payload_hash
+
+        pr_payload = {
+            "repository_url": repo_url,
+            "working_branch": working_branch,
+            "base_branch": base_branch,
+            "commit_sha": commit_sha or "",
+        }
+        pr_payload_hash = canonical_payload_hash(pr_payload)
+        existing = await context.repository.get_pending_approval_request(
+            task_id=task_id,
+            action_type="pull_request",
+            tool_name="pull_request",
+            payload_hash=pr_payload_hash,
+        )
+        if existing is not None:
+            approval_id = existing.id
+        else:
+            approval_id = f"appr_{task_id}_pull_request_{uuid.uuid4().hex[:8]}"
+            await context.repository.create_approval_request(
+                approval_id=approval_id,
+                task_id=task_id,
+                action_type="pull_request",
+                tool_name="pull_request",
+                action_payload=pr_payload,
+            )
+
+        pending_approval: Dict[str, Any] = {
+            "approval_id": approval_id,
+            "action_type": "pull_request",
+            "tool_name": "pull_request",
+            "action_payload": pr_payload,
+            "payload": pr_payload,
+            "reason": (
+                f"Pushing branch '{working_branch}' to '{repo_url}' and creating a Pull Request "
+                "requires human approval."
+            ),
+            "status": "pending",
+        }
+        await global_event_bus.publish(
+            task_id,
+            TaskEvent(
+                task_id=task_id,
+                event_type="approval_required",
+                phase=WorkflowPhase.PULL_REQUEST,
+                message=f"Human approval required to push branch '{working_branch}' and create PR",
+                data=pending_approval,
+            ),
+        )
+        return {
+            **state,
+            "current_phase": WorkflowPhase.PULL_REQUEST.value,
+            "pending_approval": pending_approval,
+        }
+
     if not is_dry_run:
         logger.info(f"[{task_id}] Pushing working branch '{working_branch}' to remote origin...")
         try:
-            git_manager.push(branch_name=working_branch, token=context.settings.github_token)
+            await git_manager.apush(branch_name=working_branch, token=context.settings.github_token)
         except Exception as push_err:
             logger.error(f"[{task_id}] Failed to push branch '{working_branch}' to remote origin: {push_err}")
             raise

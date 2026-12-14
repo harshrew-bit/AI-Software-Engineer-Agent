@@ -220,11 +220,11 @@ async def test_pull_request_node_aborts_on_push_failure(tmp_path, monkeypatch):
     context = WorkflowContext(llm_client=mock_llm)
     context.settings = Settings(github_token="ghp_mock_token_for_abort_test")
 
-    # Mock git_manager.push to raise GitWorkspaceError
-    def mock_push_fail(*args, **kwargs):
+    # Mock git_manager.apush to raise GitWorkspaceError
+    async def mock_push_fail(*args, **kwargs):
         raise GitWorkspaceError("Authentication failed during git push")
 
-    monkeypatch.setattr(GitWorkspaceManager, "push", mock_push_fail)
+    monkeypatch.setattr(GitWorkspaceManager, "apush", mock_push_fail)
 
     mock_create_pr = AsyncMock()
     monkeypatch.setattr("app.github.client.GitHubManager.create_pull_request", mock_create_pr)
@@ -237,6 +237,7 @@ async def test_pull_request_node_aborts_on_push_failure(tmp_path, monkeypatch):
         "repository_url": "https://github.com/org/repo.git",
         "commit_sha": "sha123456",
         "user_instruction": "Fix critical bug",
+        "pull_request_approved": True,
     }
 
     # Verify push failure raises GitWorkspaceError and create_pull_request is NOT called
@@ -918,3 +919,242 @@ def test_remote_clone_applies_egress_proxy_without_fallback_and_scrubs_basic_b64
     assert clone_env["HTTP_PROXY"] == "https://egress-proxy.internal:8443"
     assert clone_env["NO_PROXY"] == ""
     assert not (ws / ".git").exists()
+
+
+@pytest.mark.asyncio
+async def test_h4_async_git_subprocess_nonblocking_cancellation_and_timeout(tmp_path):
+    """H4: _run_async_git_subprocess keeps event loop responsive and kills process groups on cancel/timeout."""
+    import asyncio
+    import os
+    import subprocess
+    import sys
+    from app.repository.git_manager import GitWorkspaceError, _run_async_git_subprocess
+
+    def _is_alive(pid: int) -> bool:
+        try:
+            os.kill(pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+
+    # 1. Cancellation kills spawned process and keeps event loop responsive
+    pid_file = tmp_path / "git_cancel.pid"
+    script = (
+        "import os, time; "
+        f"open({str(pid_file)!r}, 'w').write(str(os.getpid())); "
+        "time.sleep(30)"
+    )
+    ticks = 0
+
+    async def _heartbeat():
+        nonlocal ticks
+        for _ in range(10):
+            ticks += 1
+            await asyncio.sleep(0.01)
+
+    task = asyncio.create_task(
+        _run_async_git_subprocess(
+            [sys.executable, "-c", script],
+            env=os.environ.copy(),
+            timeout_seconds=30.0,
+        )
+    )
+    hb = asyncio.create_task(_heartbeat())
+    for _ in range(100):
+        if pid_file.exists() and pid_file.read_text().strip():
+            break
+        await asyncio.sleep(0.01)
+    await hb
+    assert ticks == 10  # Event loop remained responsive while subprocess was running
+
+    pid = int(pid_file.read_text().strip())
+    assert _is_alive(pid)
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    for _ in range(50):
+        if not _is_alive(pid):
+            break
+        await asyncio.sleep(0.02)
+    assert not _is_alive(pid)
+
+    # 2. Timeout kills spawned process and raises TimeoutExpired
+    pid_file_to = tmp_path / "git_timeout.pid"
+    script_to = (
+        "import os, time; "
+        f"open({str(pid_file_to)!r}, 'w').write(str(os.getpid())); "
+        "time.sleep(30)"
+    )
+    with pytest.raises(subprocess.TimeoutExpired):
+        await _run_async_git_subprocess(
+            [sys.executable, "-c", script_to],
+            env=os.environ.copy(),
+            timeout_seconds=0.8,
+        )
+    pid_to = int(pid_file_to.read_text().strip())
+    for _ in range(50):
+        if not _is_alive(pid_to):
+            break
+        await asyncio.sleep(0.02)
+    assert not _is_alive(pid_to)
+
+
+@pytest.mark.asyncio
+async def test_h4_git_manager_concurrent_async_calls_and_ainit_apush(tmp_path):
+    """H4: ainitialize_workspace, apush, and concurrent aget_status/aget_diff/aget_active_branch_name work safely."""
+    import asyncio
+    from git import Repo as GitRepo
+    from app.config.settings import Settings
+
+    remotes_root = tmp_path / "remotes"
+    remotes_root.mkdir(exist_ok=True)
+    bare_repo = remotes_root / "origin.git"
+    GitRepo.init(str(bare_repo), bare=True)
+
+    seed_ws = tmp_path / "seed"
+    seed_repo = GitRepo.clone_from(str(bare_repo), str(seed_ws))
+    (seed_ws / "README.md").write_text("hello\n")
+    seed_repo.index.add(["README.md"])
+    seed_repo.index.commit("init")
+    seed_repo.git.branch("-M", "main")
+    seed_repo.remotes.origin.push("main")
+
+    workspaces_root = tmp_path / "workspaces"
+    workspaces_root.mkdir(exist_ok=True)
+    settings = Settings(
+        app_env="testing",
+        workspaces_root=workspaces_root,
+        allow_local_git_repositories=True,
+        allowed_local_git_roots=[str(remotes_root)],
+    )
+    ws = workspaces_root / "task-h4-async"
+    mgr = GitWorkspaceManager(task_id="task-h4-async", workspace_path=ws, settings=settings)
+
+    branch = await mgr.ainitialize_workspace(
+        repository_url=str(bare_repo),
+        base_branch="main",
+        working_branch="agent-fix/h4",
+    )
+    assert branch == "agent-fix/h4"
+
+    # Modify file and exercise concurrent async read/status/diff with fresh manager (_repo is None)
+    (ws / "README.md").write_text("hello h4\n")
+    mgr2 = GitWorkspaceManager(task_id="task-h4-async", workspace_path=ws, settings=settings)
+    status_res, diff_res, active_branch = await asyncio.gather(
+        mgr2.aget_status(),
+        mgr2.aget_diff(against_branch="main"),
+        mgr2.aget_active_branch_name(),
+    )
+    assert "README.md" in status_res["modified"]
+    assert "hello h4" in diff_res
+    assert active_branch == "agent-fix/h4"
+
+    sha = await mgr2.acommit("feat: h4 async commit")
+    assert sha
+    pushed = await mgr2.apush(branch_name="agent-fix/h4")
+    assert pushed == "agent-fix/h4"
+
+
+@pytest.mark.asyncio
+async def test_h4_partial_clone_cleanup_on_cancel_failure_and_ownership_guard(tmp_path, monkeypatch):
+    """H4: ainitialize_workspace cleans up partial clones on cancel/failure without deleting superseded workspaces."""
+    import asyncio
+    from app.config.settings import Settings
+    import app.repository.git_manager as gm_mod
+
+    remotes_root = tmp_path / "remotes"
+    remotes_root.mkdir(exist_ok=True)
+    bare_repo = remotes_root / "partial.git"
+    from git import Repo as GitRepo
+    GitRepo.init(str(bare_repo), bare=True)
+
+    workspaces_root = tmp_path / "workspaces"
+    workspaces_root.mkdir(exist_ok=True)
+    settings = Settings(
+        app_env="testing",
+        workspaces_root=workspaces_root,
+        allow_local_git_repositories=True,
+        allowed_local_git_roots=[str(remotes_root)],
+    )
+    ws = workspaces_root / "task-partial-clone"
+    mgr = GitWorkspaceManager(task_id="task-partial-clone", workspace_path=ws, settings=settings)
+
+    # 1. Cancellation during clone removes partial .git/workspace
+    clone_started = asyncio.Event()
+
+    async def cancel_clone_subproc(cmd, *, env, cwd=None, timeout_seconds=30.0):
+        (ws / ".git").mkdir(parents=True, exist_ok=True)
+        (ws / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
+        clone_started.set()
+        await asyncio.sleep(30)
+        return "", "", 0
+
+    monkeypatch.setattr(gm_mod, "_run_async_git_subprocess", cancel_clone_subproc)
+
+    t = asyncio.create_task(mgr.ainitialize_workspace(repository_url=str(bare_repo)))
+    await clone_started.wait()
+    t.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await t
+
+    assert not (ws / ".git").exists()
+    assert not ws.exists()
+    assert mgr._repo is None
+
+    # 2. Failure during clone removes partial .git/workspace
+    async def fail_clone_subproc(cmd, *, env, cwd=None, timeout_seconds=30.0):
+        (ws / ".git").mkdir(parents=True, exist_ok=True)
+        return "", "fatal: clone failed", 128
+
+    monkeypatch.setattr(gm_mod, "_run_async_git_subprocess", fail_clone_subproc)
+    with pytest.raises(GitWorkspaceError, match="Failed to clone/initialize repository"):
+        await mgr.ainitialize_workspace(repository_url=str(bare_repo))
+    assert not ws.exists()
+
+    # 3. Ownership guard: superseded init_id cannot delete a newer operation's workspace
+    ws.mkdir(parents=True, exist_ok=True)
+    (ws / "keep.txt").write_text("owned by newer init")
+    mgr._active_init_id = "newer-init-id"
+    mgr._cleanup_failed_initialize("stale-init-id")
+    assert (ws / "keep.txt").exists()
+
+
+@pytest.mark.asyncio
+async def test_h4_git_manager_cleanup_serialized_against_concurrent_repo_ops(tmp_path):
+    """H4: _state_lock serializes repository operations and cleanup without holding locks across awaits."""
+    import asyncio
+    from app.config.settings import Settings
+
+    workspaces_root = tmp_path / "workspaces"
+    workspaces_root.mkdir(exist_ok=True)
+    settings = Settings(app_env="testing", workspaces_root=workspaces_root)
+    ws = workspaces_root / "task-concurrent-cleanup"
+    mgr = GitWorkspaceManager(task_id="task-concurrent-cleanup", workspace_path=ws, settings=settings)
+    mgr.init_local_empty_repo()
+    (ws / "file.txt").write_text("v1\n")
+    await mgr.acommit("init")
+    (ws / "file.txt").write_text("v2\n")
+
+    # Concurrent status + diff + commit followed by concurrent status + cleanup must not raise race errors
+    st, diff, sha = await asyncio.gather(
+        mgr.aget_status(),
+        mgr.aget_diff(),
+        mgr.acommit("v2"),
+    )
+    assert isinstance(st, dict)
+    assert isinstance(diff, str)
+    assert sha
+
+    results = await asyncio.gather(
+        mgr.aget_status(),
+        asyncio.to_thread(mgr.cleanup),
+        return_exceptions=True,
+    )
+    # cleanup must succeed; aget_status either ran before cleanup or raised GitWorkspaceError cleanly after
+    assert results[1] is None
+    if isinstance(results[0], Exception):
+        assert isinstance(results[0], GitWorkspaceError)

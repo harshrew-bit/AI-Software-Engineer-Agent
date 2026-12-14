@@ -202,6 +202,7 @@ class TaskRepository:
         modified_files: Optional[List[str]] = None,
         test_results: Optional[List[Dict[str, Any]]] = None,
         error_message: Optional[str] = None,
+        resumable_state: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Build column update dict for task phase/status transitions."""
         values: Dict[str, Any] = {
@@ -210,6 +211,8 @@ class TaskRepository:
         }
         if status:
             values["status"] = status.value
+            if status != TaskStatus.PAUSED_FOR_APPROVAL and resumable_state is None:
+                values["resumable_state_json"] = None
         if plan:
             values["plan_json"] = plan.model_dump_json()
         if retry_count is not None:
@@ -224,6 +227,8 @@ class TaskRepository:
             values["test_results_json"] = json.dumps(test_results)
         if error_message:
             values["error_message"] = error_message
+        if resumable_state is not None:
+            values["resumable_state_json"] = json.dumps(resumable_state)
         return values
 
     async def update_task_phase(
@@ -238,14 +243,12 @@ class TaskRepository:
         modified_files: Optional[List[str]] = None,
         test_results: Optional[List[Dict[str, Any]]] = None,
         error_message: Optional[str] = None,
+        resumable_state: Optional[Dict[str, Any]] = None,
         *,
         commit: bool = True,
+        expected_statuses: Optional[Sequence[TaskStatus]] = None,
     ) -> Optional[TaskModel]:
-        """Update task phase, status, or deliverables."""
-        task = await self.get_task(task_id)
-        if not task:
-            return None
-
+        """Update task phase, status, or deliverables, optionally guarded by expected_statuses."""
         values = self._build_task_phase_values(
             phase=phase,
             status=status,
@@ -256,7 +259,36 @@ class TaskRepository:
             modified_files=modified_files,
             test_results=test_results,
             error_message=error_message,
+            resumable_state=resumable_state,
         )
+
+        if expected_statuses is not None:
+            allowed = [s.value for s in expected_statuses]
+            if not allowed:
+                return None
+            upd = await self.session.execute(
+                update(TaskModel)
+                .where(
+                    TaskModel.id == task_id,
+                    TaskModel.status.in_(allowed),
+                )
+                .values(**values)
+                .execution_options(synchronize_session=False)
+            )
+            if (upd.rowcount or 0) == 0:
+                if commit:
+                    await self.session.rollback()
+                return None
+            if commit:
+                await self.session.commit()
+            else:
+                await self.session.flush()
+            return await self.get_task(task_id, populate_existing=True)
+
+        task = await self.get_task(task_id)
+        if not task:
+            return None
+
         for field_name, field_val in values.items():
             setattr(task, field_name, field_val)
 
@@ -419,6 +451,7 @@ class TaskRepository:
         test_results: Optional[List[Dict[str, Any]]] = None,
         error_message: Optional[str] = None,
         state_snapshot: Dict[str, Any],
+        resumable_state: Optional[Dict[str, Any]] = None,
     ) -> Tuple[Optional[TaskModel], Optional[StepModel]]:
         """Atomically transition task to PAUSED_FOR_APPROVAL and insert its step snapshot in one transaction."""
         if not isinstance(state_snapshot, dict):
@@ -442,13 +475,20 @@ class TaskRepository:
             modified_files=modified_files,
             test_results=test_results,
             error_message=error_message,
+            resumable_state=resumable_state,
         )
 
         step: Optional[StepModel] = None
         try:
             upd = await self.session.execute(
                 update(TaskModel)
-                .where(TaskModel.id == task_id)
+                .where(
+                    TaskModel.id == task_id,
+                    TaskModel.status.in_([
+                        TaskStatus.PENDING.value,
+                        TaskStatus.RUNNING.value,
+                    ]),
+                )
                 .values(**values)
                 .execution_options(synchronize_session=False)
             )
@@ -561,6 +601,24 @@ class TaskRepository:
         await self.session.refresh(approval)
         return approval
 
+    async def get_pending_approval_request(
+        self,
+        *,
+        task_id: str,
+        action_type: str,
+        tool_name: str,
+        payload_hash: str,
+    ) -> Optional[ApprovalRequestModel]:
+        """Return an existing PENDING approval request matching task, action, tool, and payload hash."""
+        stmt = select(ApprovalRequestModel).where(
+            ApprovalRequestModel.task_id == task_id,
+            ApprovalRequestModel.action_type == action_type,
+            ApprovalRequestModel.tool_name == tool_name,
+            ApprovalRequestModel.payload_hash == payload_hash,
+            ApprovalRequestModel.status == ApprovalStatus.PENDING.value,
+        )
+        return (await self.session.execute(stmt)).scalars().first()
+
     async def consume_approved_request(
         self,
         *,
@@ -606,17 +664,36 @@ class TaskRepository:
         approval_id: str,
         approved: bool,
         reviewer_feedback: Optional[str] = None,
+        *,
+        task_id: str,
     ) -> Optional[ApprovalRequestModel]:
-        """Mark an approval request as approved or rejected."""
-        stmt = select(ApprovalRequestModel).where(ApprovalRequestModel.id == approval_id)
-        result = await self.session.execute(stmt)
-        approval = result.scalar_one_or_none()
-        if not approval:
+        """Atomically mark a PENDING approval request scoped to task_id as approved or rejected."""
+        if not isinstance(task_id, str) or not task_id.strip():
+            raise ValueError("task_id must be a non-empty string")
+        normalized_task_id = task_id.strip()
+        target_status = (
+            ApprovalStatus.APPROVED.value if approved else ApprovalStatus.REJECTED.value
+        )
+        upd = (
+            update(ApprovalRequestModel)
+            .where(
+                ApprovalRequestModel.id == approval_id,
+                ApprovalRequestModel.task_id == normalized_task_id,
+                ApprovalRequestModel.status == ApprovalStatus.PENDING.value,
+            )
+            .values(
+                status=target_status,
+                reviewer_feedback=reviewer_feedback,
+                resolved_at=utc_now(),
+            )
+        )
+        res = await self.session.execute(upd)
+        await self.session.commit()
+        if (res.rowcount or 0) != 1:
             return None
 
-        approval.status = ApprovalStatus.APPROVED.value if approved else ApprovalStatus.REJECTED.value
-        approval.reviewer_feedback = reviewer_feedback
-        approval.resolved_at = utc_now()
-        await self.session.commit()
-        await self.session.refresh(approval)
-        return approval
+        stmt = select(ApprovalRequestModel).where(
+            ApprovalRequestModel.id == approval_id,
+            ApprovalRequestModel.task_id == normalized_task_id,
+        )
+        return (await self.session.execute(stmt)).scalar_one_or_none()

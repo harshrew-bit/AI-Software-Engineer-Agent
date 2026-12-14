@@ -12,14 +12,14 @@ from typing import Any, Dict, List, Literal, Optional, Sequence, Set
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import Settings, get_settings
-from app.database.repository import TaskRepository, validate_owner_id
+from app.database.repository import TaskRepository, canonical_payload_hash, validate_owner_id
 from app.database.session import get_session_factory
 from app.graph.state import GraphState
 from app.knowledge.service import KnowledgeService
 from app.llm.base import BaseLLMClient
 from app.llm.factory import get_llm_client
 from app.models.db_models import StepModel
-from app.models.enums import ApprovalStatus, TaskStatus, WorkflowPhase
+from app.models.enums import ApprovalStatus, TaskStatus, ToolCategory, WorkflowPhase
 from app.models.state import AgentPlan, PendingApproval, TestExecutionSummary, ToolExecutionRecord
 from app.sandbox.factory import get_sandbox
 from app.models.task import (
@@ -103,6 +103,54 @@ def _restore_approval_knowledge_snapshot(
             )
         return None
     return snapshot_id.strip()
+
+
+def _build_pause_resumable_state(final_state: GraphState) -> Dict[str, Any]:
+    """Build resumable workflow & coding-loop state dictionary independent of knowledge snapshots."""
+    return {
+        "knowledge_coding_refreshes_used": int(final_state.get("knowledge_coding_refreshes_used") or 0),
+        "knowledge_enrichment_refreshes_used": int(
+            final_state.get("knowledge_enrichment_refreshes_used") or 0
+        ),
+        "knowledge_refresh_blocked": bool(final_state.get("knowledge_refresh_blocked", False)),
+        "knowledge_content_fingerprint": final_state.get("knowledge_content_fingerprint"),
+        "knowledge_okf_dir": final_state.get("knowledge_okf_dir"),
+        "debug_guidance": final_state.get("debug_guidance"),
+        "latest_test_passed": bool(final_state.get("latest_test_passed", False)),
+        "coding_last_interaction_id": final_state.get("coding_last_interaction_id"),
+        "coding_pending_messages": list(final_state.get("coding_pending_messages") or []),
+        "coding_unprocessed_tool_calls": list(final_state.get("coding_unprocessed_tool_calls") or []),
+        "coding_round_offset": int(final_state.get("coding_round_offset") or 0),
+        "paused_tool_call_id": (final_state.get("pending_approval") or {}).get("tool_call_id"),
+        "review_summary": final_state.get("review_summary"),
+        "commit_message": final_state.get("commit_message"),
+        "commit_sha": final_state.get("commit_sha"),
+    }
+
+
+def _restore_resumable_state(task: Any) -> Dict[str, Any]:
+    """Safely restore resumable workflow state from TaskModel.resumable_state_json (with StepModel fallback)."""
+    raw_task_state = getattr(task, "resumable_state_json", None)
+    if isinstance(raw_task_state, str) and raw_task_state.strip():
+        try:
+            decoded_task_state = json.loads(raw_task_state)
+            if isinstance(decoded_task_state, dict):
+                return decoded_task_state
+        except Exception:
+            pass
+
+    steps = getattr(task, "steps", None) or []
+    ordered = sorted(steps, key=lambda s: (s.step_index, s.started_at, s.id))
+    if not ordered or ordered[-1].state_snapshot is None:
+        return {}
+    try:
+        decoded = TaskRepository.decode_step_snapshot(ordered[-1].state_snapshot)
+    except Exception:
+        return {}
+    if not isinstance(decoded, dict):
+        return {}
+    resumable = decoded.get("resumable_state")
+    return dict(resumable) if isinstance(resumable, dict) else {}
 
 
 class ServiceShuttingDownError(RuntimeError):
@@ -529,21 +577,40 @@ class TaskManagerService:
         )
 
         # Spawn background LangGraph workflow under the same guard as shutdown
+        shutting_down = False
         with self._runtime_guard:
             if self._shutting_down:
-                raise ServiceShuttingDownError("TaskManagerService is shutting down")
-            bg_task = asyncio.create_task(
-                self._execute_workflow(
-                    task_id=task_id,
-                    repository_url=validated_repo_target,
-                    user_instruction=request.user_instruction,
-                    workspace_path=str(workspace_path),
-                    base_branch=request.base_branch,
-                    working_branch=working_branch,
-                    max_retries=request.max_retries,
+                shutting_down = True
+            else:
+                bg_task = asyncio.create_task(
+                    self._execute_workflow(
+                        task_id=task_id,
+                        repository_url=validated_repo_target,
+                        user_instruction=request.user_instruction,
+                        workspace_path=str(workspace_path),
+                        base_branch=request.base_branch,
+                        working_branch=working_branch,
+                        max_retries=request.max_retries,
+                    )
                 )
-            )
-            self._active_tasks[task_id] = bg_task
+                self._active_tasks[task_id] = bg_task
+
+        if shutting_down:
+            try:
+                await repo.update_task_phase(
+                    task_id=task_id,
+                    phase=WorkflowPhase.FINISHED,
+                    status=TaskStatus.FAILED,
+                    error_message="Service is shutting down; task creation aborted.",
+                    expected_statuses=(TaskStatus.PENDING,),
+                )
+            except Exception as cleanup_err:
+                logger.warning(f"Failed marking aborted task '{task_id}' as FAILED: {cleanup_err}")
+            try:
+                self.workspace_service.purge_workspace(task_id)
+            except Exception as ws_err:
+                logger.warning(f"Failed purging workspace for aborted task '{task_id}': {ws_err}")
+            raise ServiceShuttingDownError("TaskManagerService is shutting down")
 
         return TaskResponse(
             id=task_model.id,
@@ -589,7 +656,7 @@ class TaskManagerService:
                 )
 
                 try:
-                    git_manager.initialize_workspace(
+                    await git_manager.ainitialize_workspace(
                         repository_url=repository_url,
                         base_branch=base_branch,
                         working_branch=working_branch,
@@ -616,11 +683,19 @@ class TaskManagerService:
             async with session_factory() as session:
                 repo = TaskRepository(session)
                 current_phase = WorkflowPhase.CODING if is_resumption else WorkflowPhase.REPOSITORY_ANALYSIS
-                await repo.update_task_phase(
+                started_task = await repo.update_task_phase(
                     task_id=task_id,
                     phase=current_phase,
                     status=TaskStatus.RUNNING,
+                    expected_statuses=(
+                        TaskStatus.PENDING,
+                        TaskStatus.PAUSED_FOR_APPROVAL,
+                        TaskStatus.RUNNING,
+                    ),
                 )
+                if started_task is None:
+                    logger.info(f"Task '{task_id}' is no longer active before execution started; skipping.")
+                    return
 
                 tool_registry = create_default_tool_registry()
                 knowledge_svc = await self._acquire_workflow_knowledge_service()
@@ -663,9 +738,14 @@ class TaskManagerService:
                 pending_approval = final_state.get("pending_approval")
 
                 if pending_approval:
+                    is_pr_pause = pending_approval.get("action_type") == "pull_request"
                     task_status = TaskStatus.PAUSED_FOR_APPROVAL
-                    task_phase = WorkflowPhase.CODING
-                    error_msg = f"Action '{pending_approval.get('tool_name')}' requires human approval."
+                    task_phase = WorkflowPhase.PULL_REQUEST if is_pr_pause else WorkflowPhase.CODING
+                    error_msg = (
+                        "Pushing branch and creating Pull Request requires human approval."
+                        if is_pr_pause
+                        else f"Action '{pending_approval.get('tool_name')}' requires human approval."
+                    )
                 elif not latest_test_passed and test_results:
                     task_status = TaskStatus.FAILED
                     task_phase = WorkflowPhase.FINISHED
@@ -679,19 +759,26 @@ class TaskManagerService:
                     task_phase = WorkflowPhase.FINISHED
                     error_msg = None
 
+                updated_task: Optional[Any] = None
                 if task_status == TaskStatus.PAUSED_FOR_APPROVAL:
                     knowledge_enabled = bool(getattr(self.settings, "knowledge_enabled", True))
                     pause_snapshot_id = final_state.get("knowledge_snapshot_id")
+                    pause_resumable_state = _build_pause_resumable_state(final_state)
                     if knowledge_enabled:
                         if not isinstance(pause_snapshot_id, str) or not pause_snapshot_id.strip():
                             raise ValueError(
                                 "Cannot transition task to PAUSED_FOR_APPROVAL without a valid "
                                 "non-empty 'knowledge_snapshot_id' while knowledge_enabled=True"
                             )
-                        await repo.pause_task_for_approval(
+                        pause_node_name = (
+                            "pull_request"
+                            if pending_approval.get("action_type") == "pull_request"
+                            else "coding"
+                        )
+                        updated_task, _ = await repo.pause_task_for_approval(
                             task_id=task_id,
                             step_id=f"step_{uuid.uuid4().hex[:12]}",
-                            node_name="coding",
+                            node_name=pause_node_name,
                             phase=task_phase,
                             plan=plan_obj,
                             retry_count=final_state.get("retry_count", 0),
@@ -701,10 +788,12 @@ class TaskManagerService:
                             test_results=test_results,
                             error_message=error_msg,
                             state_snapshot={"knowledge_snapshot_id": pause_snapshot_id.strip()},
+                            resumable_state=pause_resumable_state,
                         )
                     else:
-                        # Explicit lightweight behavior when knowledge is disabled: no snapshot required or invented.
-                        await repo.update_task_phase(
+                        # Explicit lightweight behavior when knowledge is disabled: no StepModel snapshot created,
+                        # while resumable graph state is persisted on TaskModel.resumable_state_json.
+                        updated_task = await repo.update_task_phase(
                             task_id=task_id,
                             phase=task_phase,
                             status=task_status,
@@ -715,9 +804,11 @@ class TaskManagerService:
                             modified_files=modified_files,
                             test_results=test_results,
                             error_message=error_msg,
+                            resumable_state=pause_resumable_state,
+                            expected_statuses=(TaskStatus.PENDING, TaskStatus.RUNNING),
                         )
                 else:
-                    await repo.update_task_phase(
+                    updated_task = await repo.update_task_phase(
                         task_id=task_id,
                         phase=task_phase,
                         status=task_status,
@@ -728,7 +819,15 @@ class TaskManagerService:
                         modified_files=modified_files,
                         test_results=test_results,
                         error_message=error_msg,
+                        expected_statuses=(TaskStatus.PENDING, TaskStatus.RUNNING),
                     )
+
+            if updated_task is None:
+                logger.info(
+                    f"Task '{task_id}' transitioned concurrently (e.g. cancelled); "
+                    f"skipping late {task_status.value} update."
+                )
+                return
 
             if task_status == TaskStatus.COMPLETED:
                 await global_event_bus.publish(
@@ -757,25 +856,47 @@ class TaskManagerService:
                     ),
                 )
 
+        except asyncio.CancelledError:
+            async def _mark_cancelled_if_active() -> None:
+                try:
+                    async with session_factory() as session:
+                        repo = TaskRepository(session)
+                        await repo.update_task_phase(
+                            task_id=task_id,
+                            phase=WorkflowPhase.FINISHED,
+                            status=TaskStatus.CANCELLED,
+                            error_message="Task execution was cancelled.",
+                            expected_statuses=(TaskStatus.PENDING, TaskStatus.RUNNING),
+                        )
+                except Exception as cancel_db_err:
+                    logger.warning(f"Failed recording cancellation for task '{task_id}': {cancel_db_err}")
+
+            try:
+                await asyncio.shield(_mark_cancelled_if_active())
+            except Exception:
+                pass
+            raise
         except Exception as e:
             logger.error(f"Task {task_id} workflow execution failed: {e}", exc_info=True)
             async with session_factory() as session:
                 repo = TaskRepository(session)
-                await repo.update_task_phase(
+                updated_err = await repo.update_task_phase(
                     task_id=task_id,
                     phase=WorkflowPhase.FINISHED,
                     status=TaskStatus.FAILED,
                     error_message=str(e),
+                    expected_statuses=(TaskStatus.PENDING, TaskStatus.RUNNING),
                 )
-            await global_event_bus.publish(
-                task_id,
-                TaskEvent(
-                    task_id=task_id,
-                    event_type="task_failed",
-                    phase=WorkflowPhase.FINISHED,
-                    message=f"Task failed: {str(e)}",
-                ),
-            )
+            if updated_err is not None:
+                await global_event_bus.publish(
+                    task_id,
+                    TaskEvent(
+                        task_id=task_id,
+                        event_type="task_failed",
+                        phase=WorkflowPhase.FINISHED,
+                        message=f"Task failed: {str(e)}",
+                    ),
+                )
         finally:
             self._active_tasks.pop(task_id, None)
 
@@ -909,7 +1030,7 @@ class TaskManagerService:
 
         git_manager = GitWorkspaceManager(task_id=task_id, workspace_path=Path(task.workspace_path))
         try:
-            return git_manager.get_diff(against_branch=task.base_branch)
+            return await git_manager.aget_diff(against_branch=task.base_branch)
         except Exception:
             return ""
 
@@ -972,174 +1093,341 @@ class TaskManagerService:
                 task.steps or [],
                 require_snapshot=require_snapshot,
             )
-
-            # 2. Resolve the approval request record in the database
-            approval = await repo.resolve_approval_request(
-                approval_id=approval_id,
-                approved=approved,
-                reviewer_feedback=feedback,
-            )
-            if not approval:
-                logger.warning(f"Approval request '{approval_id}' not found for task '{task_id}'.")
-                return False
-
-            # 3. Publish approval_resolved event
-            await global_event_bus.publish(
-                task_id,
-                TaskEvent(
-                    task_id=task_id,
-                    event_type="approval_resolved",
-                    phase=WorkflowPhase.CODING,
-                    message=f"Human approval resolved: {'APPROVED' if approved else 'REJECTED'}",
-                    data={"approval_id": approval_id, "approved": approved, "feedback": feedback},
-                ),
-            )
-
-            # 4. Reconstruct tool history & modified files from DB
-            tool_history: List[Dict[str, Any]] = []
-            for tc in task.tool_calls or []:
-                tool_history.append({
-                    "tool_name": tc.tool_name,
-                    "call_id": tc.id,
-                    "success": (tc.error is None or tc.error == ""),
-                    "output": tc.output_result,
-                    "error": tc.error,
-                    "requires_approval": tc.requires_approval,
-                    "approval_status": tc.approval_status,
-                    "execution_time_ms": tc.execution_time_ms,
-                })
-
-            modified_files_list = json.loads(task.modified_files_json) if task.modified_files_json else []
-            modified_files_set = set(modified_files_list)
-            plan_dict = json.loads(task.plan_json) if task.plan_json else None
-            test_results = json.loads(task.test_results_json) if task.test_results_json else []
+            resumable_state = _restore_resumable_state(task)
 
             workspace_path = Path(task.workspace_path)
             git_manager = GitWorkspaceManager(task_id=task_id, workspace_path=workspace_path)
-            sandbox = get_sandbox(workspace_path=workspace_path)
-            tool_registry = create_default_tool_registry()
-            tool_context = ToolExecutionContext(
-                task_id=task_id,
-                workspace_path=workspace_path,
-                git_manager=git_manager,
-                sandbox=sandbox,
-                settings=self.settings,
-                repository=repo,
+            matching_pending = next(
+                (a for a in (task.approval_requests or []) if a.id == approval_id),
+                None,
             )
-
-            # 5. Handle action execution (if approved) or rejection note (if rejected)
-            raw_payload = {}
-            if approval.action_payload:
-                try:
-                    raw_payload = json.loads(approval.action_payload) if isinstance(approval.action_payload, str) else approval.action_payload
-                except Exception:
-                    raw_payload = {}
-
-            if approved:
-                # Execute the approved dangerous tool with server-verified approval_id
-                logger.info(f"Executing approved tool '{approval.tool_name}' for task '{task_id}'")
-                tool_res = await tool_registry.dispatch(
-                    tool_name=approval.tool_name,
-                    arguments=raw_payload,
-                    context=tool_context,
-                    approved_approval_id=approval_id,
+            raw_tool_call_id = resumable_state.get("paused_tool_call_id")
+            paused_tool_call_id = (
+                raw_tool_call_id
+                if isinstance(raw_tool_call_id, str) and raw_tool_call_id.strip()
+                else None
+            )
+            if (
+                matching_pending is not None
+                and matching_pending.action_type != "pull_request"
+                and paused_tool_call_id is None
+            ):
+                raise ValueError(
+                    f"Missing paused_tool_call_id in resumable state for approval '{approval_id}' on task '{task_id}'"
                 )
-                tool_history.append(tool_res.model_dump())
-
-                if approval.tool_name in ("create_file", "modify_file", "delete_file"):
-                    target_f = raw_payload.get("file_path")
-                    if target_f:
-                        modified_files_set.add(target_f)
-
-                await global_event_bus.publish(
-                    task_id,
-                    TaskEvent(
-                        task_id=task_id,
-                        event_type="tool_execution",
-                        phase=WorkflowPhase.CODING,
-                        message=f"Executed approved {approval.tool_name} (success={tool_res.success})",
-                        data={
-                            "tool_name": approval.tool_name,
-                            "success": tool_res.success,
-                            "requires_approval": False,
-                            "execution_time_ms": tool_res.execution_time_ms,
-                        },
-                    ),
-                )
-            else:
-                # Rejection handling
-                reject_msg = f"Action rejected by reviewer: {feedback or 'No feedback provided'}"
-                tool_history.append({
-                    "tool_name": approval.tool_name,
-                    "call_id": f"rejected_{approval_id}",
-                    "success": False,
-                    "output": None,
-                    "error": reject_msg,
-                    "requires_approval": False,
-                    "approval_status": "rejected",
-                    "execution_time_ms": 0.0,
-                })
-                await global_event_bus.publish(
-                    task_id,
-                    TaskEvent(
-                        task_id=task_id,
-                        event_type="tool_execution",
-                        phase=WorkflowPhase.CODING,
-                        message=f"Tool execution rejected: {approval.tool_name}",
-                        data={
-                            "tool_name": approval.tool_name,
-                            "success": False,
-                            "error": reject_msg,
-                        },
-                    ),
-                )
-
-            # Inspect git status for modified files
+            needs_sandbox = approved and not (
+                matching_pending is not None and matching_pending.action_type == "pull_request"
+            )
+            # Pre-acquire sandbox BEFORE mutating approval state only when a tool needs it;
+            # rejecting an approval or resuming pull_request does not execute a sandboxed tool.
+            sandbox = (
+                await asyncio.to_thread(get_sandbox, workspace_path=workspace_path)
+                if needs_sandbox
+                else None
+            )
+            approval_resolved_committed = False
             try:
-                status = git_manager.get_status()
-                for f in status.get("modified", []) + status.get("untracked", []):
-                    modified_files_set.add(f)
-            except Exception:
-                pass
-
-            # 6. Build initial state for resumed workflow
-            initial_graph_state: GraphState = {
-                "task_id": task.id,
-                "repository_url": task.repository_url,
-                "base_branch": task.base_branch,
-                "working_branch": task.working_branch,
-                "workspace_path": task.workspace_path,
-                "user_instruction": task.user_instruction,
-                "current_phase": WorkflowPhase.CODING.value,
-                "plan": plan_dict,
-                "tool_history": tool_history,
-                "modified_files": sorted(list(modified_files_set)),
-                "test_results": test_results,
-                "max_retries": task.max_retries,
-                "retry_count": task.retry_count,
-                "pending_approval": None,
-                "knowledge_snapshot_id": restored_snapshot_id,
-            }
-
-            # 7. Launch resumed workflow in the background under the same guard as shutdown
-            with self._runtime_guard:
-                if self._shutting_down:
-                    raise ServiceShuttingDownError("TaskManagerService is shutting down")
-                bg_task = asyncio.create_task(
-                    self._execute_workflow(
-                        task_id=task.id,
-                        repository_url=task.repository_url,
-                        user_instruction=task.user_instruction,
-                        workspace_path=task.workspace_path,
-                        base_branch=task.base_branch,
-                        working_branch=task.working_branch,
-                        max_retries=task.max_retries,
-                        is_resumption=True,
-                        initial_graph_state=initial_graph_state,
-                    )
+                # 2. Resolve the approval request record in the database (scoped to task_id & PENDING)
+                approval = await repo.resolve_approval_request(
+                    approval_id=approval_id,
+                    approved=approved,
+                    reviewer_feedback=feedback,
+                    task_id=task_id,
                 )
-                self._active_tasks[task_id] = bg_task
-            return True
+                if not approval:
+                    logger.warning(f"Approval request '{approval_id}' not found for task '{task_id}'.")
+                    return False
+                approval_resolved_committed = True
+
+                # 3. Publish approval_resolved event
+                resolved_phase = (
+                    WorkflowPhase.PULL_REQUEST
+                    if approval.action_type == "pull_request"
+                    else WorkflowPhase.CODING
+                )
+                await global_event_bus.publish(
+                    task_id,
+                    TaskEvent(
+                        task_id=task_id,
+                        event_type="approval_resolved",
+                        phase=resolved_phase,
+                        message=f"Human approval resolved: {'APPROVED' if approved else 'REJECTED'}",
+                        data={"approval_id": approval_id, "approved": approved, "feedback": feedback},
+                    ),
+                )
+
+                # 4. Reconstruct tool history & modified files from DB
+                tool_history: List[Dict[str, Any]] = []
+                for tc in task.tool_calls or []:
+                    parsed_args: Dict[str, Any] = {}
+                    if tc.input_parameters:
+                        try:
+                            decoded_args = json.loads(tc.input_parameters)
+                            if isinstance(decoded_args, dict):
+                                parsed_args = decoded_args
+                        except Exception:
+                            parsed_args = {}
+                    tool_history.append({
+                        "tool_name": tc.tool_name,
+                        "call_id": tc.id,
+                        "input_args": parsed_args,
+                        "success": (tc.error is None or tc.error == ""),
+                        "output": tc.output_result,
+                        "error": tc.error,
+                        "requires_approval": tc.requires_approval,
+                        "approval_status": tc.approval_status,
+                        "execution_time_ms": tc.execution_time_ms,
+                    })
+
+                modified_files_list = json.loads(task.modified_files_json) if task.modified_files_json else []
+                modified_files_set = set(modified_files_list)
+                plan_dict = json.loads(task.plan_json) if task.plan_json else None
+                test_results = json.loads(task.test_results_json) if task.test_results_json else []
+
+                workspace_path = Path(task.workspace_path)
+                tool_registry = create_default_tool_registry()
+                tool_context = ToolExecutionContext(
+                    task_id=task_id,
+                    workspace_path=workspace_path,
+                    git_manager=git_manager,
+                    sandbox=sandbox,
+                    settings=self.settings,
+                    repository=repo,
+                )
+
+                # 5. Handle action execution (if approved) or rejection note (if rejected)
+                raw_payload = {}
+                if approval.action_payload:
+                    try:
+                        raw_payload = json.loads(approval.action_payload) if isinstance(approval.action_payload, str) else approval.action_payload
+                    except Exception:
+                        raw_payload = {}
+
+                restored_pending_messages = list(resumable_state.get("coding_pending_messages") or [])
+                pull_request_approved: Optional[bool] = None
+
+                if approval.action_type == "pull_request":
+                    if approved:
+                        expected_pr_payload = {
+                            "repository_url": task.repository_url,
+                            "working_branch": task.working_branch,
+                            "base_branch": task.base_branch,
+                            "commit_sha": task.commit_sha or "",
+                        }
+                        consumed = await repo.consume_approved_request(
+                            approval_id=approval_id,
+                            task_id=task_id,
+                            tool_name="pull_request",
+                            payload_hash=canonical_payload_hash(expected_pr_payload),
+                        )
+                        if not consumed:
+                            raise ValueError(
+                                f"Pull request approval verification failed for task '{task_id}'"
+                            )
+                        pull_request_approved = True
+                    else:
+                        pull_request_approved = False
+                elif approved:
+                    # Execute the approved dangerous tool with server-verified approval_id
+                    logger.info(f"Executing approved tool '{approval.tool_name}' for task '{task_id}'")
+                    allowed_categories = (
+                        set(ToolCategory)
+                        if restored_snapshot_id is not None
+                        else {c for c in ToolCategory if c != ToolCategory.KNOWLEDGE}
+                    )
+                    tool_res = await tool_registry.dispatch(
+                        tool_name=approval.tool_name,
+                        arguments=raw_payload,
+                        context=tool_context,
+                        approved_approval_id=approval_id,
+                        allowed_categories=allowed_categories,
+                    )
+                    tool_history.append(tool_res.model_dump())
+                    resolved_tool_content = (
+                        tool_res.output
+                        if tool_res.success and tool_res.output
+                        else (
+                            "Tool executed successfully."
+                            if tool_res.success
+                            else f"Error executing {approval.tool_name}: {tool_res.error}"
+                        )
+                    )
+                    restored_pending_messages.append({
+                        "role": "tool",
+                        "content": resolved_tool_content,
+                        "name": approval.tool_name,
+                        "tool_call_id": paused_tool_call_id,
+                    })
+
+                    if approval.tool_name in ("create_file", "modify_file", "delete_file"):
+                        target_f = raw_payload.get("file_path")
+                        if target_f:
+                            modified_files_set.add(target_f)
+
+                    await global_event_bus.publish(
+                        task_id,
+                        TaskEvent(
+                            task_id=task_id,
+                            event_type="tool_execution",
+                            phase=WorkflowPhase.CODING,
+                            message=f"Executed approved {approval.tool_name} (success={tool_res.success})",
+                            data={
+                                "tool_name": approval.tool_name,
+                                "success": tool_res.success,
+                                "requires_approval": False,
+                                "execution_time_ms": tool_res.execution_time_ms,
+                            },
+                        ),
+                    )
+                else:
+                    # Rejection handling
+                    reject_msg = f"Action rejected by reviewer: {feedback or 'No feedback provided'}"
+                    tool_history.append({
+                        "tool_name": approval.tool_name,
+                        "call_id": f"rejected_{approval_id}",
+                        "success": False,
+                        "output": None,
+                        "error": reject_msg,
+                        "requires_approval": False,
+                        "approval_status": "rejected",
+                        "execution_time_ms": 0.0,
+                    })
+                    restored_pending_messages.append({
+                        "role": "tool",
+                        "content": f"Error executing {approval.tool_name}: {reject_msg}",
+                        "name": approval.tool_name,
+                        "tool_call_id": paused_tool_call_id,
+                    })
+                    await global_event_bus.publish(
+                        task_id,
+                        TaskEvent(
+                            task_id=task_id,
+                            event_type="tool_execution",
+                            phase=WorkflowPhase.CODING,
+                            message=f"Tool execution rejected: {approval.tool_name}",
+                            data={
+                                "tool_name": approval.tool_name,
+                                "success": False,
+                                "error": reject_msg,
+                            },
+                        ),
+                    )
+
+                # Inspect git status for modified files
+                try:
+                    status = await git_manager.aget_status()
+                    for f in status.get("modified", []) + status.get("untracked", []):
+                        modified_files_set.add(f)
+                except Exception:
+                    pass
+
+                # 6. Build initial state for resumed workflow
+                initial_graph_state: GraphState = {
+                    "task_id": task.id,
+                    "repository_url": task.repository_url,
+                    "base_branch": task.base_branch,
+                    "working_branch": task.working_branch,
+                    "workspace_path": task.workspace_path,
+                    "user_instruction": task.user_instruction,
+                    "current_phase": (
+                        WorkflowPhase.PULL_REQUEST.value
+                        if pull_request_approved is not None
+                        else WorkflowPhase.CODING.value
+                    ),
+                    "is_resumption": True,
+                    "plan": plan_dict,
+                    "tool_history": tool_history,
+                    "modified_files": sorted(list(modified_files_set)),
+                    "test_results": test_results,
+                    "latest_test_passed": bool(resumable_state.get("latest_test_passed", False)),
+                    "max_retries": task.max_retries,
+                    "retry_count": task.retry_count,
+                    "debug_guidance": resumable_state.get("debug_guidance"),
+                    "pending_approval": None,
+                    "review_summary": resumable_state.get("review_summary"),
+                    "commit_message": resumable_state.get("commit_message"),
+                    "commit_sha": task.commit_sha or resumable_state.get("commit_sha"),
+                    "pull_request_approved": pull_request_approved,
+                    "knowledge_snapshot_id": restored_snapshot_id,
+                    "knowledge_content_fingerprint": resumable_state.get("knowledge_content_fingerprint"),
+                    "knowledge_okf_dir": resumable_state.get("knowledge_okf_dir"),
+                    "knowledge_coding_refreshes_used": int(
+                        resumable_state.get("knowledge_coding_refreshes_used") or 0
+                    ),
+                    "knowledge_enrichment_refreshes_used": int(
+                        resumable_state.get("knowledge_enrichment_refreshes_used") or 0
+                    ),
+                    "knowledge_refresh_blocked": bool(
+                        resumable_state.get("knowledge_refresh_blocked", False)
+                    ),
+                    "coding_last_interaction_id": resumable_state.get("coding_last_interaction_id"),
+                    "coding_pending_messages": restored_pending_messages,
+                    "coding_unprocessed_tool_calls": list(
+                        resumable_state.get("coding_unprocessed_tool_calls") or []
+                    ),
+                    "coding_round_offset": int(resumable_state.get("coding_round_offset") or 0),
+                }
+
+                # 7. Launch resumed workflow in the background under the same guard as shutdown
+                with self._runtime_guard:
+                    if self._shutting_down:
+                        raise ServiceShuttingDownError("TaskManagerService is shutting down")
+                    bg_task = asyncio.create_task(
+                        self._execute_workflow(
+                            task_id=task.id,
+                            repository_url=task.repository_url,
+                            user_instruction=task.user_instruction,
+                            workspace_path=task.workspace_path,
+                            base_branch=task.base_branch,
+                            working_branch=task.working_branch,
+                            max_retries=task.max_retries,
+                            is_resumption=True,
+                            initial_graph_state=initial_graph_state,
+                        )
+                    )
+                    self._active_tasks[task_id] = bg_task
+                return True
+            except asyncio.CancelledError:
+                if approval_resolved_committed:
+                    async def _abort_stranded_pause_cancel() -> None:
+                        try:
+                            async with get_session_factory()() as abort_s:
+                                await TaskRepository(abort_s).update_task_phase(
+                                    task_id=task_id,
+                                    phase=WorkflowPhase.FINISHED,
+                                    status=TaskStatus.CANCELLED,
+                                    error_message="Approval resumption was cancelled.",
+                                    expected_statuses=(TaskStatus.PAUSED_FOR_APPROVAL,),
+                                )
+                        except Exception as abort_err:
+                            logger.warning(f"Failed updating stranded paused task '{task_id}' on cancel: {abort_err}")
+                    try:
+                        await asyncio.shield(_abort_stranded_pause_cancel())
+                    except Exception:
+                        pass
+                raise
+            except Exception as resume_err:
+                if approval_resolved_committed:
+                    try:
+                        async with get_session_factory()() as abort_s:
+                            await TaskRepository(abort_s).update_task_phase(
+                                task_id=task_id,
+                                phase=WorkflowPhase.FINISHED,
+                                status=TaskStatus.FAILED,
+                                error_message=f"Approval resumption failed: {resume_err}",
+                                expected_statuses=(TaskStatus.PAUSED_FOR_APPROVAL,),
+                            )
+                    except Exception as abort_err:
+                        logger.warning(f"Failed updating stranded paused task '{task_id}' on error: {abort_err}")
+                raise
+            finally:
+                if sandbox is not None:
+                    try:
+                        await sandbox.cleanup()
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as cleanup_err:
+                        logger.warning(f"Sandbox cleanup failed during approval resolution for '{task_id}': {cleanup_err}")
         finally:
             with self._runtime_guard:
                 self._approval_in_progress.discard(task_id)
@@ -1172,9 +1460,23 @@ class TaskManagerService:
         if bg_task and not bg_task.done():
             bg_task.cancel()
 
-        await repo.update_task_phase(
+        updated_cancel = await repo.update_task_phase(
             task_id=task_id,
             phase=WorkflowPhase.FINISHED,
             status=TaskStatus.CANCELLED,
+            expected_statuses=(
+                TaskStatus.PENDING,
+                TaskStatus.RUNNING,
+                TaskStatus.PAUSED_FOR_APPROVAL,
+            ),
         )
-        return True
+        if updated_cancel is not None:
+            return True
+
+        latest = await repo.get_task(task_id, populate_existing=True)
+        if latest is not None and latest.status in (
+            TaskStatus.CANCELLED.value,
+            TaskStatus.FAILED.value,
+        ):
+            return True
+        return False

@@ -1,5 +1,6 @@
 """GitHub Pull Request and Comment tools."""
 
+import asyncio
 from typing import Optional
 from pydantic import BaseModel, Field
 
@@ -44,12 +45,11 @@ class CreatePullRequestTool(BaseTool):
     async def _run(self, args: CreatePullRequestInput, context: ToolExecutionContext) -> ToolResult:
         try:
             gh = GitHubManager(token=context.settings.github_token)
-            working_branch = context.git_manager.repo.active_branch.name
+            working_branch = await context.git_manager.aget_active_branch_name()
+            origin_url = await context.git_manager.aget_origin_url()
 
             pr_info = await gh.create_pull_request(
-                repository_url=context.git_manager.repo.remotes.origin.url
-                if hasattr(context.git_manager.repo.remotes, "origin")
-                else "https://github.com/example/repo",
+                repository_url=origin_url or "https://github.com/example/repo",
                 title=args.title,
                 body=args.body,
                 head_branch=working_branch,
@@ -89,7 +89,7 @@ class GetPullRequestTool(BaseTool):
     async def _run(self, args: GetPullRequestInput, context: ToolExecutionContext) -> ToolResult:
         try:
             gh = GitHubManager(token=context.settings.github_token)
-            repo_url = _resolve_task_github_repo_url(args.repository_url, context)
+            repo_url = await asyncio.to_thread(_resolve_task_github_repo_url, args.repository_url, context)
 
             pr_info = await gh.get_pull_request(
                 repository_url=repo_url,
@@ -130,7 +130,7 @@ class AddPullRequestCommentTool(BaseTool):
     async def _run(self, args: AddPullRequestCommentInput, context: ToolExecutionContext) -> ToolResult:
         try:
             gh = GitHubManager(token=context.settings.github_token)
-            repo_url = _resolve_task_github_repo_url(args.repository_url, context)
+            repo_url = await asyncio.to_thread(_resolve_task_github_repo_url, args.repository_url, context)
 
             comment_info = await gh.add_pull_request_comment(
                 repository_url=repo_url,

@@ -2,7 +2,9 @@
 
 import asyncio
 import logging
+import os
 import shlex
+import signal
 import time
 from pathlib import Path
 from typing import Dict, Optional, Sequence, Union
@@ -25,6 +27,71 @@ class LocalSubprocessSandbox(BaseSandbox):
         self.workspace_path = workspace_path.resolve()
         if not self.workspace_path.exists():
             self.workspace_path.mkdir(parents=True, exist_ok=True)
+
+    async def _terminate_process_tree(
+        self,
+        process: asyncio.subprocess.Process,
+        *,
+        grace_seconds: float = 0.5,
+    ) -> None:
+        """Terminate a subprocess and its entire POSIX process group cleanly, then reap it."""
+        if process.returncode is not None:
+            return
+
+        pid = getattr(process, "pid", None)
+        owned_pgid: Optional[int] = None
+        if os.name == "posix" and hasattr(os, "killpg") and isinstance(pid, int) and pid > 0:
+            try:
+                pgid = os.getpgid(pid)
+                if pgid == pid:
+                    owned_pgid = pgid
+            except (ProcessLookupError, PermissionError, OSError):
+                owned_pgid = None
+
+        def _signal_pg_or_process(sig: int) -> None:
+            if owned_pgid is not None:
+                try:
+                    os.killpg(owned_pgid, sig)
+                    return
+                except (ProcessLookupError, PermissionError, OSError):
+                    pass
+            if process.returncode is not None:
+                return
+            try:
+                if sig == signal.SIGTERM:
+                    process.terminate()
+                else:
+                    process.kill()
+            except ProcessLookupError:
+                pass
+
+        try:
+            _signal_pg_or_process(signal.SIGTERM)
+            try:
+                await asyncio.wait_for(process.wait(), timeout=grace_seconds)
+            except asyncio.TimeoutError:
+                pass
+
+            # Always send SIGKILL to the owned process group even if the direct child
+            # already exited on SIGTERM, so SIGTERM-ignoring grandchildren cannot survive.
+            if owned_pgid is not None:
+                try:
+                    os.killpg(owned_pgid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError, OSError):
+                    pass
+            elif process.returncode is None:
+                try:
+                    process.kill()
+                except ProcessLookupError:
+                    pass
+
+            if process.returncode is None:
+                try:
+                    await asyncio.wait_for(process.wait(), timeout=2.0)
+                except asyncio.TimeoutError:
+                    logger.warning("Timed out waiting for killed process %s to exit", pid)
+        except Exception as kill_err:
+            logger.warning(f"Error terminating process tree: {kill_err}")
 
     async def run_command(
         self,
@@ -80,22 +147,26 @@ class LocalSubprocessSandbox(BaseSandbox):
         # 4. Execute asynchronously with strict timeout (preferring exec without shell for argv)
         start_time = time.perf_counter()
         timed_out = False
+        subprocess_kwargs: Dict[str, object] = {
+            "cwd": str(cwd),
+            "env": safe_env,
+            "stdout": asyncio.subprocess.PIPE,
+            "stderr": asyncio.subprocess.PIPE,
+        }
+        if os.name == "posix":
+            subprocess_kwargs["start_new_session"] = True
+
+        process: Optional[asyncio.subprocess.Process] = None
         try:
             if is_argv:
                 process = await asyncio.create_subprocess_exec(
                     *[str(c) for c in command],
-                    cwd=str(cwd),
-                    env=safe_env,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
+                    **subprocess_kwargs,  # type: ignore[arg-type]
                 )
             else:
                 process = await asyncio.create_subprocess_shell(
                     command_str,
-                    cwd=str(cwd),
-                    env=safe_env,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
+                    **subprocess_kwargs,  # type: ignore[arg-type]
                 )
 
             try:
@@ -105,17 +176,20 @@ class LocalSubprocessSandbox(BaseSandbox):
                 exit_code = process.returncode or 0
                 stdout = stdout_bytes.decode("utf-8", errors="replace")
                 stderr = stderr_bytes.decode("utf-8", errors="replace")
+            except asyncio.CancelledError:
+                await self._terminate_process_tree(process)
+                raise
             except asyncio.TimeoutError:
                 timed_out = True
-                try:
-                    process.kill()
-                    await process.wait()
-                except Exception as kill_err:
-                    logger.warning(f"Error killing timed out process: {kill_err}")
+                await self._terminate_process_tree(process)
                 exit_code = 124  # Standard timeout exit code
                 stdout = ""
                 stderr = f"Command timed out after {timeout} seconds."
 
+        except asyncio.CancelledError:
+            if process is not None and process.returncode is None:
+                await self._terminate_process_tree(process)
+            raise
         except Exception as e:
             logger.error(f"Execution failed: {e}")
             return ExecutionResult(

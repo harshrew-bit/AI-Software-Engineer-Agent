@@ -21,8 +21,9 @@ class GitStatusTool(BaseTool):
 
     async def _run(self, args: GitStatusInput, context: ToolExecutionContext) -> ToolResult:
         try:
-            status = context.git_manager.get_status()
-            lines = [f"Branch: {context.git_manager.repo.active_branch.name}"]
+            status = await context.git_manager.aget_status()
+            branch_name = await context.git_manager.aget_active_branch_name()
+            lines = [f"Branch: {branch_name}"]
 
             for cat, files in status.items():
                 if files:
@@ -58,7 +59,7 @@ class GitDiffTool(BaseTool):
 
     async def _run(self, args: GitDiffInput, context: ToolExecutionContext) -> ToolResult:
         try:
-            diff_text = context.git_manager.get_diff(against_branch=args.against_branch)
+            diff_text = await context.git_manager.aget_diff(against_branch=args.against_branch)
             output = diff_text if diff_text.strip() else "(No diff detected)"
             return ToolResult(
                 tool_name=self.name,
@@ -83,7 +84,7 @@ class GitCommitTool(BaseTool):
 
     async def _run(self, args: GitCommitInput, context: ToolExecutionContext) -> ToolResult:
         try:
-            commit_sha = context.git_manager.commit(message=args.message)
+            commit_sha = await context.git_manager.acommit(message=args.message)
             if not commit_sha:
                 return ToolResult(
                     tool_name=self.name,

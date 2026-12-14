@@ -42,8 +42,13 @@ class GraphState(TypedDict, total=False):
     plan: Optional[Dict[str, Any]]
 
     # Coding & Tools
+    is_resumption: bool
     tool_history: List[Dict[str, Any]]
     modified_files: List[str]
+    coding_last_interaction_id: Optional[str]
+    coding_pending_messages: List[Dict[str, Any]]
+    coding_unprocessed_tool_calls: List[Dict[str, Any]]
+    coding_round_offset: int
 
     # Testing & Debugging Loop
     test_results: List[Dict[str, Any]]
@@ -57,5 +62,6 @@ class GraphState(TypedDict, total=False):
     review_summary: Optional[str]
     commit_message: Optional[str]
     commit_sha: Optional[str]
+    pull_request_approved: Optional[bool]
     pull_request_url: Optional[str]
     error_message: Optional[str]

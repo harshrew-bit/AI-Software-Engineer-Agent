@@ -132,8 +132,9 @@ class ToolRegistry:
         bypass_approval: bool = False,
         *,
         approved_approval_id: Optional[str] = None,
+        allowed_categories: Optional[Iterable[ToolCategory]] = None,
     ) -> ToolResult:
-        """Execute a tool with parameter validation, security checks, and database audit logging."""
+        """Execute a tool with category, parameter validation, security checks, and database audit logging."""
         tool = self.get_tool(tool_name)
         if not tool:
             result = ToolResult(
@@ -142,6 +143,20 @@ class ToolRegistry:
                 error=f"Tool '{tool_name}' is not registered in the tool registry.",
             )
             return result
+
+        if allowed_categories is not None:
+            allowed = _normalize_category_filter(
+                allowed_categories, param_name="allowed_categories"
+            )
+            if allowed is not None and tool.category not in allowed:
+                return ToolResult(
+                    tool_name=tool_name,
+                    success=False,
+                    error=(
+                        f"Tool '{tool_name}' (category '{tool.category.value}') "
+                        "is not permitted in the current execution phase."
+                    ),
+                )
 
         logger.info(f"Dispatching tool '{tool_name}' for task '{context.task_id}'")
         raw_args = arguments if isinstance(arguments, dict) else arguments.model_dump()

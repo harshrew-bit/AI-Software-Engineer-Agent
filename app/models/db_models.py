@@ -50,6 +50,7 @@ class TaskModel(Base):
     plan_json = Column(Text, nullable=True)
     modified_files_json = Column(Text, nullable=True)
     test_results_json = Column(Text, nullable=True)
+    resumable_state_json = Column(Text, nullable=True)
     retry_count = Column(Integer, default=0, nullable=False)
     max_retries = Column(Integer, default=5, nullable=False)
 

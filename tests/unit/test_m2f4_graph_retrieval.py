@@ -150,9 +150,24 @@ async def test_coding_node_activation_gating_and_context_propagation(
         registry = create_default_tool_registry()
         orig_dispatch = registry.dispatch
 
-        async def spy_dispatch(tool_name, arguments, context, bypass_approval=False):
+        async def spy_dispatch(
+            tool_name,
+            arguments,
+            context,
+            bypass_approval=False,
+            *,
+            approved_approval_id=None,
+            allowed_categories=None,
+        ):
             captured_ctx.append(context)
-            return await orig_dispatch(tool_name, arguments, context, bypass_approval=bypass_approval)
+            return await orig_dispatch(
+                tool_name,
+                arguments,
+                context,
+                bypass_approval=bypass_approval,
+                approved_approval_id=approved_approval_id,
+                allowed_categories=allowed_categories,
+            )
 
         with patch.object(registry, "dispatch", side_effect=spy_dispatch):
             ctx_on = WorkflowContext(
@@ -217,10 +232,23 @@ async def test_coding_node_activation_gating_and_context_propagation(
             reg_off = create_default_tool_registry()
             orig_off_dispatch = reg_off.dispatch
 
-            async def spy_off(tool_name, arguments, context, bypass_approval=False):
+            async def spy_off(
+                tool_name,
+                arguments,
+                context,
+                bypass_approval=False,
+                *,
+                approved_approval_id=None,
+                allowed_categories=None,
+            ):
                 off_ctxs.append(context)
                 return await orig_off_dispatch(
-                    tool_name, arguments, context, bypass_approval=bypass_approval
+                    tool_name,
+                    arguments,
+                    context,
+                    bypass_approval=bypass_approval,
+                    approved_approval_id=approved_approval_id,
+                    allowed_categories=allowed_categories,
                 )
 
             with patch.object(reg_off, "dispatch", side_effect=spy_off):
@@ -1034,10 +1062,10 @@ async def test_prompt_guidance_and_approval_pause_resume_resets_counters(
                 assert done_task is not None
                 assert done_task.status == TaskStatus.COMPLETED.value
 
-            # Both initial and resumed runs start coding_node with reset budgets
+            # H1: Resumed run preserves coding_used budget instead of resetting it to 0
             assert resumed_coding_inputs == [
                 {"coding_used": 0, "enrich_used": 0, "blocked": False},
-                {"coding_used": 0, "enrich_used": 0, "blocked": False},
+                {"coding_used": 1, "enrich_used": 0, "blocked": False},
             ]
         finally:
             await svc.shutdown_knowledge_runtime()
