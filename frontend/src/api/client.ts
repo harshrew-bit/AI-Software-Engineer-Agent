@@ -2,6 +2,8 @@
  * Base API Client
  */
 
+export const IS_DEMO_ONLY = import.meta.env.VITE_DEMO_ONLY === 'true';
+
 export const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000').replace(/\/+$/, '');
 
 let inMemoryAccessToken: string | null = null;
@@ -26,6 +28,9 @@ export class ApiError extends Error {
 }
 
 export async function request<T>(endpoint: string, options: RequestInit = {}): Promise<T> {
+  if (IS_DEMO_ONLY) {
+    throw new ApiError(0, 'Live API requests are disabled in demo-only mode.');
+  }
   const url = `${API_BASE_URL}${endpoint.startsWith('/') ? endpoint : `/${endpoint}`}`;
 
   const headers: Record<string, string> = {

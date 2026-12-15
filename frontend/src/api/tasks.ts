@@ -2,7 +2,7 @@
  * Task API Service Functions
  */
 
-import { request, API_BASE_URL, getAccessToken } from './client';
+import { request, API_BASE_URL, getAccessToken, IS_DEMO_ONLY } from './client';
 import type {
   CreateTaskRequest,
   TaskResponse,
@@ -63,6 +63,11 @@ export async function cancelTask(taskId: string): Promise<{ task_id: string; can
   });
 }
 
+export interface SubscribeTaskEventsCallbacks {
+  onOpen?: () => void;
+  onClose?: () => void;
+}
+
 /**
  * Connect to SSE stream for live task updates via fetch() with Bearer Authorization header.
  * Never places JWTs in URLs or query parameters.
@@ -71,21 +76,35 @@ export async function cancelTask(taskId: string): Promise<{ task_id: string; can
 export function subscribeToTaskEvents(
   taskId: string,
   onEvent: (event: TaskEvent) => void,
-  onError?: (err: unknown) => void
+  onError?: (err: unknown) => void,
+  callbacks?: SubscribeTaskEventsCallbacks
 ): () => void {
+  if (IS_DEMO_ONLY) {
+    return () => {};
+  }
   const url = `${API_BASE_URL}/api/v1/tasks/${encodeURIComponent(taskId)}/events`;
   const controller = new AbortController();
 
   const dispatchFrame = (rawFrame: string) => {
+    let eventName: string | undefined;
     const dataLines: string[] = [];
     for (const line of rawFrame.split(/\r?\n/)) {
-      if (line.startsWith('data:')) {
+      if (line.startsWith(':')) {
+        // Keepalive / SSE comment frame
+        continue;
+      }
+      if (line.startsWith('event:')) {
+        eventName = line.slice(6).trim();
+      } else if (line.startsWith('data:')) {
         dataLines.push(line.slice(5).trimStart());
       }
     }
     if (dataLines.length === 0) return;
     try {
       const parsed: TaskEvent = JSON.parse(dataLines.join('\n'));
+      if (!parsed.event_type && eventName) {
+        parsed.event_type = eventName;
+      }
       onEvent(parsed);
     } catch (err) {
       console.error('Error parsing SSE event:', err);
@@ -112,6 +131,10 @@ export function subscribeToTaskEvents(
         return;
       }
 
+      if (!controller.signal.aborted) {
+        callbacks?.onOpen?.();
+      }
+
       const reader = response.body.getReader();
       const decoder = new TextDecoder('utf-8');
       let buffer = '';
@@ -128,8 +151,13 @@ export function subscribeToTaskEvents(
           }
         }
       }
+      buffer += decoder.decode();
       if (buffer.trim()) {
         dispatchFrame(buffer);
+      }
+
+      if (!controller.signal.aborted) {
+        callbacks?.onClose?.();
       }
     } catch (err) {
       if ((err as { name?: string })?.name === 'AbortError') {

@@ -5,125 +5,139 @@
 @layer base {
   :root {
     color-scheme: dark;
+    --lt-bg: #07080A;
+    --lt-surface: rgba(14, 17, 22, 0.86);
+    --lt-surface-code: rgba(9, 11, 15, 0.94);
+    --lt-hairline: rgba(255, 255, 255, 0.14);
+    --lt-text: #F4F7FB;
+    --lt-muted: #C2CAD6;
+    --lt-accent: #9CC9E8;
+    --lt-success: #6FCF97;
+    --lt-error: #EB7A77;
   }
 
   body {
-    @apply bg-background text-slate-200 font-sans selection:bg-copper-500/30 selection:text-champagne-100;
+    @apply bg-bg text-ink font-sans text-[15px] leading-relaxed antialiased selection:bg-accent/25 selection:text-ink;
     font-feature-settings: "cv02", "cv03", "cv04", "cv11";
     text-rendering: optimizeLegibility;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
   }
 
-  /* Custom subtle scrollbars */
+  h1, h2, h3, h4 {
+    @apply tracking-tight text-ink;
+  }
+
+  :focus-visible {
+    outline: 2px solid #9CC9E8;
+    outline-offset: 2px;
+  }
+
+  svg.lucide {
+    stroke-width: 1.75;
+  }
+
+  /* Subtle dark titanium scrollbars */
   ::-webkit-scrollbar {
     width: 6px;
     height: 6px;
   }
 
   ::-webkit-scrollbar-track {
-    background: #06080e;
+    background: #07080A;
   }
 
   ::-webkit-scrollbar-thumb {
-    background: #171f2e;
+    background: rgba(255, 255, 255, 0.12);
     border-radius: 9999px;
-    border: 1px solid rgba(255, 255, 255, 0.04);
   }
 
   ::-webkit-scrollbar-thumb:hover {
-    background: #253147;
+    background: rgba(156, 201, 232, 0.28);
   }
 }
 
 @layer components {
-  /* Primary Frosted Glass Panel - Smoked Architectural Glass */
+  /* Primary Liquid Titanium Glass Surface (~86% opaque for crisp legibility) */
   .glass-card,
   .glass-panel {
-    background-color: rgba(12, 17, 28, 0.65);
-    backdrop-filter: blur(24px) saturate(135%);
-    -webkit-backdrop-filter: blur(24px) saturate(135%);
-    border: 1px solid rgba(255, 255, 255, 0.08);
-    box-shadow: 0 20px 50px -10px rgba(0, 0, 0, 0.65), 0 0 0 1px rgba(255, 255, 255, 0.04), inset 0 1px 1px 0 rgba(248, 229, 208, 0.12);
-    border-radius: 1rem;
+    background-color: rgba(14, 17, 22, 0.86);
+    backdrop-filter: blur(24px);
+    -webkit-backdrop-filter: blur(24px);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    box-shadow:
+      0 24px 64px -16px rgba(0, 0, 0, 0.78),
+      inset 0 1px 0 0 rgba(255, 255, 255, 0.10);
+    border-radius: 16px;
   }
 
-  /* Interactive Hover State */
   .glass-card-hover,
   .glass-panel-hover {
-    transition: all 0.25s cubic-bezier(0.16, 1, 0.3, 1);
+    transition:
+      background-color 240ms cubic-bezier(0.22, 1, 0.36, 1),
+      border-color 240ms cubic-bezier(0.22, 1, 0.36, 1),
+      box-shadow 240ms cubic-bezier(0.22, 1, 0.36, 1);
   }
   .glass-card-hover:hover,
   .glass-panel-hover:hover {
-    background-color: rgba(16, 23, 38, 0.78);
-    border-color: rgba(248, 229, 208, 0.2);
-    box-shadow: 0 24px 60px -8px rgba(0, 0, 0, 0.75), 0 0 0 1px rgba(248, 229, 208, 0.18), inset 0 1px 1px 0 rgba(248, 229, 208, 0.18), 0 0 30px -5px rgba(217, 130, 91, 0.14);
+    background-color: rgba(20, 24, 31, 0.90);
+    border-color: rgba(255, 255, 255, 0.24);
+    box-shadow:
+      0 28px 72px -16px rgba(0, 0, 0, 0.85),
+      inset 0 1px 0 0 rgba(255, 255, 255, 0.16);
   }
 
-  /* Subtle Glass for Secondary Info, Chips & Menus */
+  /* Secondary / Recessed Glass */
   .glass-panel-subtle {
-    background-color: rgba(10, 15, 25, 0.45);
-    backdrop-filter: blur(16px);
-    -webkit-backdrop-filter: blur(16px);
-    border: 1px solid rgba(255, 255, 255, 0.06);
-    box-shadow: inset 0 1px 0 0 rgba(248, 229, 208, 0.08);
+    background-color: rgba(14, 17, 22, 0.85);
+    backdrop-filter: blur(24px);
+    -webkit-backdrop-filter: blur(24px);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    box-shadow: inset 0 1px 0 0 rgba(255, 255, 255, 0.06);
+    border-radius: 16px;
   }
 
-  /* Dense Opaque Surface for Code, Terminal, Diffs - Preserving Maximum Contrast */
+  /* Code & Log Surface */
   .glass-surface-code {
-    background-color: rgba(7, 10, 16, 0.94);
-    backdrop-filter: blur(20px);
-    -webkit-backdrop-filter: blur(20px);
-    border: 1px solid rgba(255, 255, 255, 0.08);
-    box-shadow: inset 0 2px 4px 0 rgba(0, 0, 0, 0.7);
+    background-color: rgba(9, 11, 15, 0.94);
+    backdrop-filter: blur(24px);
+    -webkit-backdrop-filter: blur(24px);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    box-shadow:
+      inset 0 2px 6px 0 rgba(0, 0, 0, 0.65),
+      inset 0 1px 0 0 rgba(255, 255, 255, 0.06);
+    border-radius: 16px;
   }
 
-  /* Buttons */
+  /* Legacy helper buttons mapped to Liquid Titanium tokens */
   .btn-primary {
-    @apply px-4 py-2.5 bg-gradient-to-r from-[#d9825b] via-[#c86f49] to-[#b05c38] hover:from-[#e28e67] hover:via-[#d1764f] hover:to-[#bc623e] text-white font-medium rounded-xl transition-all duration-200 disabled:opacity-40 disabled:cursor-not-allowed flex items-center justify-center gap-2 shadow-lg shadow-copper-900/40 hover:shadow-copper-900/60 border border-copper-300/30 active:scale-[0.99];
+    @apply px-4 py-2 text-[14px] bg-accent text-[#07080A] hover:bg-[#B4D8F0] font-medium rounded-xl transition-colors duration-200 disabled:opacity-40 disabled:cursor-not-allowed inline-flex items-center justify-center gap-2 border border-white/25;
   }
 
   .btn-secondary {
-    @apply px-4 py-2 bg-white/[0.04] hover:bg-white/[0.08] text-slate-200 hover:text-white border border-white/[0.1] hover:border-white/[0.18] font-medium rounded-xl transition-all duration-150 disabled:opacity-40 disabled:cursor-not-allowed flex items-center justify-center gap-2 backdrop-blur-md shadow-sm;
+    @apply px-4 py-2 text-[14px] bg-white/[0.06] hover:bg-white/[0.11] text-ink border border-hairline hover:border-hairline-strong font-medium rounded-xl transition-colors duration-200 disabled:opacity-40 disabled:cursor-not-allowed inline-flex items-center justify-center gap-2 backdrop-blur-md;
   }
 
   .btn-danger {
-    @apply px-4 py-2 bg-rose-900/70 hover:bg-rose-800 text-rose-100 font-medium rounded-xl transition-all duration-150 disabled:opacity-40 disabled:cursor-not-allowed flex items-center justify-center gap-2 shadow-lg shadow-rose-950/50 border border-rose-500/30;
+    @apply px-4 py-2 text-[14px] bg-error/15 hover:bg-error/25 text-error border border-error/40 font-medium rounded-xl transition-colors duration-200 disabled:opacity-40 disabled:cursor-not-allowed inline-flex items-center justify-center gap-2;
   }
 
   .btn-ghost {
-    @apply px-3 py-1.5 text-slate-400 hover:text-champagne-200 hover:bg-white/[0.05] rounded-lg transition-colors flex items-center gap-1.5 text-xs;
+    @apply px-3 py-1.5 text-[13px] text-muted hover:text-ink hover:bg-white/[0.06] rounded-lg transition-colors duration-200 inline-flex items-center gap-1.5;
   }
 }
 
-/* Fallback for browsers that do not support backdrop-filter */
-@supports not (backdrop-filter: blur(16px)) {
+@supports not (backdrop-filter: blur(24px)) {
   .glass-card,
-  .glass-panel {
-    background-color: #0c111c !important;
-  }
+  .glass-panel,
   .glass-panel-subtle {
-    background-color: #0e1422 !important;
+    background-color: #12151A !important;
+  }
+  .glass-surface-code {
+    background-color: #0A0C10 !important;
   }
 }
 
-/* Subtle pulse animation for active phase */
-@keyframes active-pulse {
-  0%, 100% {
-    opacity: 1;
-    transform: scale(1);
-  }
-  50% {
-    opacity: 0.75;
-    transform: scale(1.03);
-  }
-}
-
-.animate-active-pulse {
-  animation: active-pulse 2.5s cubic-bezier(0.4, 0, 0.6, 1) infinite;
-}
-
-/* Reduced motion support */
 @media (prefers-reduced-motion: reduce) {
   *, ::before, ::after {
     animation-duration: 0.01ms !important;
@@ -131,17 +145,4 @@
     transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;
   }
-
-  .animate-active-pulse,
-  .animate-spin,
-  .animate-pulse,
-  .animate-bounce,
-  .animate-ambient-slow,
-  .animate-ambient-reverse,
-  .animate-shimmer-ridge,
-  .animate-shimmer-ridge-reverse {
-    animation: none !important;
-  }
 }
-
-

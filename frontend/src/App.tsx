@@ -1,74 +1,119 @@
-import { useState, useEffect } from 'react';
+import React, { Suspense, lazy } from 'react';
+import {
+  Navigate,
+  Route,
+  Routes,
+  useLocation,
+  useNavigate,
+  useParams,
+} from 'react-router-dom';
+import { MotionConfig } from 'framer-motion';
+import { IS_DEMO_ONLY } from './api/client';
+import { LiquidTitaniumBackground } from './components/background/LiquidTitaniumBackground';
 import { Navbar } from './components/layout/Navbar';
+import { GlassPanel, Skeleton, ToastProvider } from './components/ui';
+import { LandingPage } from './pages/LandingPage';
 import { DashboardPage } from './pages/DashboardPage';
 import { TaskDetailPage } from './pages/TaskDetailPage';
-import { TopographicBackground } from './components/common/TopographicBackground';
+import { DemoOnlyNotice } from './pages/DemoOnlyNotice';
+
+const DemoPage = lazy(() => import('./pages/DemoPage'));
+
+const TaskDetailRoute: React.FC = () => {
+  const { id } = useParams<{ id: string }>();
+  const navigate = useNavigate();
+
+  if (IS_DEMO_ONLY) {
+    return <DemoOnlyNotice />;
+  }
+
+  if (!id) {
+    return <Navigate to="/app" replace />;
+  }
+
+  return <TaskDetailPage taskId={id} onBack={() => navigate('/app')} />;
+};
+
+const LegacyTaskQueryRedirect: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const location = useLocation();
+  const params = new URLSearchParams(location.search);
+  const legacyTaskId = params.get('taskId')?.trim();
+
+  if (legacyTaskId) {
+    return <Navigate to={`/app/tasks/${encodeURIComponent(legacyTaskId)}`} replace />;
+  }
+
+  return <>{children}</>;
+};
+
+const DemoRouteFallback: React.FC = () => (
+  <div className="space-y-6 pb-16">
+    <GlassPanel className="p-6 space-y-3">
+      <Skeleton className="h-6 w-48" />
+      <Skeleton className="h-4 w-80 max-w-full" />
+      <Skeleton className="h-2 w-full rounded-full" />
+    </GlassPanel>
+    <GlassPanel className="p-6 space-y-4">
+      <Skeleton className="h-8 w-64 max-w-full" />
+      <Skeleton className="h-24 w-full rounded-xl" />
+    </GlassPanel>
+  </div>
+);
 
 export function App() {
-  const [selectedTaskId, setSelectedTaskId] = useState<string | null>(() => {
-    const params = new URLSearchParams(window.location.search);
-    return params.get('taskId') || window.location.hash.replace(/^#\/?/, '') || null;
-  });
+  const location = useLocation();
+  const navigate = useNavigate();
 
-  // Sync taskId with URL query params for bookmarking and page refreshes
-  useEffect(() => {
-    const url = new URL(window.location.href);
-    if (selectedTaskId) {
-      url.searchParams.set('taskId', selectedTaskId);
-    } else {
-      url.searchParams.delete('taskId');
-    }
-    window.history.replaceState({}, '', url.toString());
-  }, [selectedTaskId]);
-
-  const handleSelectTask = (taskId: string) => {
-    setSelectedTaskId(taskId);
-    window.scrollTo({ top: 0, behavior: 'smooth' });
-  };
-
-  const handleBackToDashboard = () => {
-    setSelectedTaskId(null);
-    window.scrollTo({ top: 0, behavior: 'smooth' });
-  };
+  const showBack = !IS_DEMO_ONLY && location.pathname.startsWith('/app/tasks/');
 
   return (
-    <div className="min-h-screen bg-midnight-950 text-slate-200 flex flex-col font-sans relative selection:bg-copper-500/30 selection:text-champagne-100">
-      {/* Bespoke Topographic Intelligence Background */}
-      <TopographicBackground />
+    <MotionConfig reducedMotion="user">
+      <ToastProvider>
+        <div className="min-h-screen bg-bg text-ink flex flex-col font-sans relative overflow-x-clip">
+          <LiquidTitaniumBackground />
 
-      {/* Main Workspace Layer */}
-      <div className="relative z-10 flex flex-col min-h-screen">
-        <Navbar
-          showBack={!!selectedTaskId}
-          onBackToDashboard={handleBackToDashboard}
-        />
-
-        <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 pt-6 pb-12">
-          {selectedTaskId ? (
-            <TaskDetailPage
-              taskId={selectedTaskId}
-              onBack={handleBackToDashboard}
+          <div className="relative z-10 flex flex-col min-h-screen">
+            <Navbar
+              showBack={showBack}
+              onBackToDashboard={() => navigate('/app')}
             />
-          ) : (
-            <DashboardPage onSelectTask={handleSelectTask} />
-          )}
-        </main>
 
-        <footer className="border-t border-white/[0.06] py-5 mt-auto bg-midnight-950/70 backdrop-blur-md">
-          <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 flex flex-col sm:flex-row items-center justify-between gap-3 text-xs text-mist-400 font-mono">
-            <div className="flex items-center gap-2">
-              <span className="w-1.5 h-1.5 rounded-full bg-copper-400/80 inline-block"></span>
-              <span>Topographic Intelligence Workspace &bull; Autonomous LangGraph &amp; Docker Sandbox</span>
-            </div>
-            <div className="text-mist-500">
-              React 18 &bull; Vite &bull; Tailwind CSS &bull; FastAPI SSE
-            </div>
+            <main className="flex-1 w-full max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pt-6 md:pt-8">
+              <LegacyTaskQueryRedirect>
+                <Routes>
+                  <Route path="/" element={<LandingPage />} />
+                  <Route
+                    path="/app"
+                    element={
+                      IS_DEMO_ONLY ? (
+                        <DemoOnlyNotice />
+                      ) : (
+                        <DashboardPage
+                          onSelectTask={(taskId) =>
+                            navigate(`/app/tasks/${encodeURIComponent(taskId)}`)
+                          }
+                        />
+                      )
+                    }
+                  />
+                  <Route path="/app/tasks/:id" element={<TaskDetailRoute />} />
+                  <Route
+                    path="/demo"
+                    element={
+                      <Suspense fallback={<DemoRouteFallback />}>
+                        <DemoPage />
+                      </Suspense>
+                    }
+                  />
+                  <Route path="*" element={<Navigate to="/" replace />} />
+                </Routes>
+              </LegacyTaskQueryRedirect>
+            </main>
           </div>
-        </footer>
-      </div>
-    </div>
+        </div>
+      </ToastProvider>
+    </MotionConfig>
   );
 }
 
 export default App;
-

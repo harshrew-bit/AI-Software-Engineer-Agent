@@ -6,7 +6,6 @@ interface CodeBlockProps {
   language?: string;
   maxHeight?: string;
   title?: string;
-  collapsed?: boolean;
 }
 
 export const CodeBlock: React.FC<CodeBlockProps> = ({
@@ -33,53 +32,60 @@ export const CodeBlock: React.FC<CodeBlockProps> = ({
   };
 
   if (!formattedCode) {
-    return <div className="text-xs text-mist-500 italic p-3">No content available</div>;
+    return (
+      <div className="text-[13px] text-muted italic p-3">No content available</div>
+    );
   }
 
   const isDiff = language.toLowerCase() === 'diff';
 
   return (
-    <div className="rounded-xl border border-white/[0.08] bg-midnight-950/95 overflow-hidden shadow-inner-copper">
+    <div className="glass-surface-code overflow-hidden max-w-full">
       {title && (
-        <div className="flex items-center justify-between px-3.5 py-2 bg-midnight-900/90 border-b border-white/[0.06] text-xs font-mono text-champagne-300">
+        <div className="flex items-center justify-between gap-3 px-4 py-2.5 bg-white/[0.03] border-b border-hairline text-[13px] font-mono text-ink">
           <span className="truncate font-medium">{title}</span>
-          <span className="text-[10px] px-2 py-0.5 rounded-full bg-white/[0.04] text-mist-300 uppercase tracking-wider">
+          <span className="text-[13px] px-2.5 py-0.5 rounded-full bg-white/[0.06] text-muted uppercase tracking-wider border border-hairline shrink-0">
             {language}
           </span>
         </div>
       )}
       <div className="relative group">
         <button
+          type="button"
           onClick={handleCopy}
-          className="absolute top-2.5 right-2.5 p-1.5 rounded-lg bg-midnight-900/90 border border-white/[0.08] text-mist-400 opacity-0 group-hover:opacity-100 hover:text-white hover:bg-midnight-800 transition-all text-xs flex items-center gap-1.5 backdrop-blur-sm z-10 shadow-sm"
+          aria-label="Copy code"
+          className="absolute top-2.5 right-2.5 px-2.5 py-1.5 rounded-lg bg-[#181D25] border border-hairline-strong text-muted hover:text-ink hover:border-white/35 transition-colors duration-200 text-[13px] inline-flex items-center gap-1.5 z-10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
           title="Copy code"
         >
           {copied ? (
             <>
-              <Check className="w-3.5 h-3.5 text-emerald-400" />
-              <span className="text-[10px] text-emerald-400 font-mono">Copied</span>
+              <Check className="w-3.5 h-3.5 text-success" />
+              <span className="text-[13px] text-success font-mono">Copied</span>
             </>
           ) : (
             <>
-              <Copy className="w-3.5 h-3.5 text-mist-400 hover:text-champagne-300" />
-              <span className="text-[10px] font-mono">Copy</span>
+              <Copy className="w-3.5 h-3.5" />
+              <span className="text-[13px] font-mono">Copy</span>
             </>
           )}
         </button>
 
         <pre
-          className={`p-3.5 font-mono text-xs text-slate-200 overflow-x-auto overflow-y-auto ${maxHeight} leading-relaxed select-text whitespace-pre`}
+          className={`p-4 pt-12 sm:pt-4 font-mono text-[13px] text-ink overflow-x-auto overflow-y-auto ${maxHeight} leading-relaxed select-text whitespace-pre`}
         >
           {isDiff ? (
             <code>
               {formattedCode.split('\n').map((line, idx) => {
-                let lineClass = 'text-slate-300';
+                let lineClass = 'text-ink';
                 if (line.startsWith('+') && !line.startsWith('+++')) {
-                  lineClass = 'text-emerald-300 bg-emerald-950/40 -mx-3.5 px-3.5 block border-l-2 border-emerald-500';
+                  lineClass =
+                    'text-success bg-success/10 -mx-4 px-4 block border-l-2 border-success';
                 } else if (line.startsWith('-') && !line.startsWith('---')) {
-                  lineClass = 'text-rose-300 bg-rose-950/40 -mx-3.5 px-3.5 block border-l-2 border-rose-500';
+                  lineClass =
+                    'text-error bg-error/10 -mx-4 px-4 block border-l-2 border-error';
                 } else if (line.startsWith('@@')) {
-                  lineClass = 'text-champagne-300 bg-copper-950/30 -mx-3.5 px-3.5 block font-semibold';
+                  lineClass =
+                    'text-accent bg-accent/10 -mx-4 px-4 block font-semibold';
                 }
                 return (
                   <span key={idx} className={lineClass}>
@@ -97,4 +103,3 @@ export const CodeBlock: React.FC<CodeBlockProps> = ({
     </div>
   );
 };
-

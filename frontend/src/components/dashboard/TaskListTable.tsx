@@ -1,19 +1,13 @@
-import React, { useState, useMemo } from 'react';
-import {
-  ExternalLink,
-  GitPullRequest,
-  GitBranch,
-  RefreshCw,
-  Terminal,
-  Search,
-} from 'lucide-react';
+import React, { useMemo, useState } from 'react';
+import { ExternalLink, RefreshCw } from 'lucide-react';
 import { StatusBadge } from '../common/StatusBadge';
+import { Button, GlassPanel, Skeleton } from '../ui';
 import type { TaskResponse } from '../../types/task';
-
 
 interface TaskListTableProps {
   tasks: TaskResponse[];
   loading: boolean;
+  error?: string | null;
   onSelectTask: (taskId: string) => void;
   onRefresh: () => void;
 }
@@ -21,6 +15,7 @@ interface TaskListTableProps {
 export const TaskListTable: React.FC<TaskListTableProps> = ({
   tasks,
   loading,
+  error = null,
   onSelectTask,
   onRefresh,
 }) => {
@@ -29,8 +24,7 @@ export const TaskListTable: React.FC<TaskListTableProps> = ({
 
   const formatDate = (dateStr: string) => {
     try {
-      const date = new Date(dateStr);
-      return date.toLocaleDateString(undefined, {
+      return new Date(dateStr).toLocaleDateString(undefined, {
         month: 'short',
         day: 'numeric',
         hour: '2-digit',
@@ -43,7 +37,8 @@ export const TaskListTable: React.FC<TaskListTableProps> = ({
 
   const getRepoName = (url: string) => {
     try {
-      const parts = url.replace(/\/+$/, '').split('/');
+      const cleaned = url.replace(/\/+$/, '').replace(/\.git$/, '');
+      const parts = cleaned.split('/');
       if (parts.length >= 2) {
         return `${parts[parts.length - 2]}/${parts[parts.length - 1]}`;
       }
@@ -54,12 +49,13 @@ export const TaskListTable: React.FC<TaskListTableProps> = ({
   };
 
   const filteredTasks = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
     return tasks.filter((task) => {
       const matchesSearch =
-        searchQuery.trim() === '' ||
-        task.id.toLowerCase().includes(searchQuery.toLowerCase()) ||
-        task.repository_url.toLowerCase().includes(searchQuery.toLowerCase()) ||
-        task.user_instruction.toLowerCase().includes(searchQuery.toLowerCase());
+        q === '' ||
+        task.id.toLowerCase().includes(q) ||
+        task.repository_url.toLowerCase().includes(q) ||
+        task.user_instruction.toLowerCase().includes(q);
 
       const matchesStatus =
         statusFilter === 'all' || task.status === statusFilter;
@@ -68,175 +64,186 @@ export const TaskListTable: React.FC<TaskListTableProps> = ({
     });
   }, [tasks, searchQuery, statusFilter]);
 
-  return (
-    <div className="glass-panel overflow-hidden relative">
-      {/* Subtle top edge warm champagne specular highlight */}
-      <div className="absolute top-0 left-0 right-0 h-px bg-gradient-to-r from-transparent via-champagne-300/30 to-transparent pointer-events-none" />
+  const hasFilters = searchQuery.trim() !== '' || statusFilter !== 'all';
 
-      {/* Table Header Bar */}
-      <div className="p-5 md:p-6 border-b border-white/[0.06] flex flex-col md:flex-row md:items-center justify-between gap-4">
-        <div>
-          <div className="flex items-center gap-2">
-            <span className="w-1.5 h-1.5 rounded-full bg-copper-400"></span>
-            <span className="text-[11px] font-mono text-mist-400 uppercase tracking-widest">
-              Execution Registry
-            </span>
-          </div>
-          <h3 className="text-base font-bold text-white flex items-center gap-2 mt-1">
-            <Terminal className="w-4 h-4 text-copper-400" />
-            <span>Agent Task Runs</span>
-            <span className="text-xs font-mono px-2.5 py-0.5 rounded-full bg-white/[0.04] border border-white/[0.08] text-champagne-200">
-              {tasks.length} total
-            </span>
-          </h3>
-          <p className="text-xs text-mist-300 mt-0.5">
-            Audit history of autonomous repository clones, diffs, tests, and pull requests.
+  return (
+    <GlassPanel className="overflow-hidden">
+      <div className="p-5 md:p-6 border-b border-hairline flex flex-col gap-4">
+        <div className="min-w-0">
+          <h2 className="text-lg font-semibold tracking-tight text-ink">
+            Recent runs
+          </h2>
+          <p className="text-[15px] text-muted mt-0.5">
+            Select a run to inspect tool traces, diffs, test results, and approval state.
           </p>
         </div>
 
-        {/* Search, Filter & Refresh Controls */}
-        <div className="flex items-center gap-2.5 flex-wrap">
-          {/* Quick text filter */}
-          <div className="relative">
-            <Search className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 text-mist-500 pointer-events-none" />
-            <input
-              type="text"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Filter tasks..."
-              className="pl-8 pr-3 py-1.5 bg-midnight-950/80 border border-white/[0.08] rounded-xl text-xs text-slate-200 placeholder-mist-600 focus:outline-none focus:border-copper-400/70 w-36 sm:w-48 font-mono shadow-inner-copper"
-            />
-          </div>
+        <div className="flex flex-col sm:flex-row sm:items-center gap-2.5 w-full">
+          <input
+            type="text"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder="Search repo or prompt..."
+            aria-label="Search recent runs"
+            className="px-3.5 h-10 bg-surface-input border border-input-border hover:border-white/40 rounded-xl text-[14px] text-ink placeholder:text-placeholder focus-visible:outline-none focus-visible:border-accent focus-visible:ring-2 focus-visible:ring-accent/45 w-full sm:flex-1 sm:max-w-xs font-mono"
+          />
 
-          {/* Status filter dropdown */}
-          <div className="relative">
+          <div className="flex items-center gap-2.5 w-full sm:w-auto sm:ml-auto">
             <select
               value={statusFilter}
               onChange={(e) => setStatusFilter(e.target.value)}
-              className="px-2.5 py-1.5 bg-midnight-950/80 border border-white/[0.08] rounded-xl text-xs text-mist-300 focus:outline-none focus:border-copper-400/70 font-mono"
+              aria-label="Filter by status"
+              className="flex-1 sm:flex-none px-3 py-2 h-10 leading-normal bg-surface-input border border-input-border hover:border-white/40 rounded-xl text-[14px] text-ink focus-visible:outline-none focus-visible:border-accent focus-visible:ring-2 focus-visible:ring-accent/45 font-mono"
             >
-              <option value="all">All Statuses</option>
-              <option value="completed">Completed</option>
+              <option value="all">All statuses</option>
+              <option value="pending">Queued</option>
               <option value="running">Running</option>
               <option value="paused_for_approval">Awaiting Approval</option>
+              <option value="completed">Completed</option>
               <option value="failed">Failed</option>
-              <option value="pending">Queued</option>
+              <option value="cancelled">Cancelled</option>
             </select>
-          </div>
 
-          <button
-            onClick={onRefresh}
-            disabled={loading}
-            className="p-2 rounded-xl bg-white/[0.04] border border-white/[0.08] text-mist-300 hover:text-white hover:bg-white/[0.08] transition-all shadow-sm"
-            title="Refresh task list"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin text-copper-400' : ''}`} />
-          </button>
+            <button
+              type="button"
+              onClick={onRefresh}
+              disabled={loading}
+              className="h-10 w-10 shrink-0 inline-flex items-center justify-center rounded-xl bg-white/[0.07] border border-hairline text-muted hover:text-ink hover:bg-white/[0.12] transition-colors duration-200 disabled:opacity-45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+              title="Refresh runs"
+              aria-label="Refresh runs"
+            >
+              <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin text-accent' : ''}`} />
+            </button>
+          </div>
         </div>
       </div>
 
-      {tasks.length === 0 ? (
-        <div className="p-12 text-center">
-          <div className="w-12 h-12 rounded-xl bg-graphite-900/80 border border-white/[0.06] flex items-center justify-center mx-auto mb-3 text-mist-500">
-            <Terminal className="w-6 h-6" />
+      {error && (
+        <div
+          role="alert"
+          className="px-5 py-3.5 bg-error/10 border-b border-error/30 flex items-center justify-between gap-3 text-[14px] text-error"
+        >
+          <span className="min-w-0 truncate">{error}</span>
+          <Button variant="secondary" size="sm" onClick={onRefresh}>
+            Retry
+          </Button>
+        </div>
+      )}
+
+      {loading && tasks.length === 0 ? (
+        <div className="p-5 md:p-6 space-y-3" aria-label="Loading recent runs">
+          {[0, 1, 2, 3].map((row) => (
+            <div
+              key={row}
+              className="p-4 rounded-xl bg-white/[0.04] border border-hairline flex items-center justify-between gap-4"
+            >
+              <div className="space-y-2 flex-1">
+                <Skeleton className="h-4 w-40" />
+                <Skeleton className="h-3.5 w-3/4" />
+              </div>
+              <div className="flex items-center gap-3 shrink-0">
+                <Skeleton rounded="full" className="h-7 w-20" />
+                <Skeleton className="h-4 w-16" />
+              </div>
+            </div>
+          ))}
+        </div>
+      ) : error && tasks.length === 0 ? (
+        <div className="p-10 sm:p-12 text-center space-y-3">
+          <p className="text-[15px] font-medium text-ink">Unable to load runs</p>
+          <p className="text-[14px] text-muted max-w-sm mx-auto leading-relaxed">
+            Ensure the backend API server is running and reachable, then try again.
+          </p>
+          <div className="pt-1">
+            <Button variant="secondary" size="sm" onClick={onRefresh}>
+              Retry connection
+            </Button>
           </div>
-          <h4 className="text-sm font-semibold text-slate-200">No agent tasks registered</h4>
-          <p className="text-xs text-mist-400 mt-1 max-w-sm mx-auto">
-            Launch your first engineering task above to initialize the autonomous LangGraph runner.
+        </div>
+      ) : tasks.length === 0 ? (
+        <div className="p-10 sm:p-12 text-center space-y-1.5">
+          <p className="text-[15px] font-medium text-ink">No runs yet</p>
+          <p className="text-[14px] text-muted max-w-sm mx-auto leading-relaxed">
+            Enter a repository URL and instruction above to start your first run.
           </p>
         </div>
       ) : filteredTasks.length === 0 ? (
-        <div className="p-8 text-center text-xs text-mist-500 italic">
-          No tasks matched the current filter query.
+        <div className="p-10 text-center space-y-3">
+          <p className="text-[14px] text-muted">
+            No runs match the current search or status filter.
+          </p>
+          {hasFilters && (
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() => {
+                setSearchQuery('');
+                setStatusFilter('all');
+              }}
+            >
+              Clear filters
+            </Button>
+          )}
         </div>
       ) : (
-        <div className="overflow-x-auto">
-          <table className="w-full text-left text-xs border-collapse">
-            <thead>
-              <tr className="bg-midnight-950/80 border-b border-white/[0.06] text-mist-400 uppercase tracking-wider font-mono text-[11px]">
-                <th className="py-3 px-4 font-medium">Task ID</th>
-                <th className="py-3 px-4 font-medium">Repository &amp; Instruction</th>
-                <th className="py-3 px-4 font-medium">Status</th>
-                <th className="py-3 px-4 font-medium">Phase</th>
-                <th className="py-3 px-4 font-medium">Deliverables</th>
-                <th className="py-3 px-4 font-medium">Created</th>
-                <th className="py-3 px-4 text-right font-medium">Action</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-white/[0.04]">
-              {filteredTasks.map((task) => (
-                <tr
-                  key={task.id}
-                  onClick={() => onSelectTask(task.id)}
-                  className="hover:bg-white/[0.03] cursor-pointer transition-colors group"
-                >
-                  <td className="py-3.5 px-4 font-mono font-medium text-champagne-300 whitespace-nowrap">
-                    <span className="group-hover:underline">{task.id}</span>
-                  </td>
+        <div className="divide-y divide-white/[0.08]">
+          {filteredTasks.map((task) => (
+            <div
+              key={task.id}
+              role="button"
+              tabIndex={0}
+              onClick={() => onSelectTask(task.id)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  onSelectTask(task.id);
+                }
+              }}
+              className="px-5 md:px-6 py-4 hover:bg-white/[0.04] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent focus-visible:bg-white/[0.05] cursor-pointer transition-colors duration-200 flex flex-col lg:flex-row lg:items-center justify-between gap-3"
+            >
+              <div className="min-w-0 flex-1 space-y-1">
+                <div className="flex items-center gap-2.5 flex-wrap">
+                  <span className="font-mono text-[14px] font-medium text-ink truncate max-w-full">
+                    {getRepoName(task.repository_url)}
+                  </span>
+                  <span className="font-mono text-[13px] text-muted truncate max-w-full">
+                    {task.id}
+                  </span>
+                </div>
+                <p className="text-[15px] text-muted truncate max-w-2xl">
+                  {task.user_instruction}
+                </p>
+              </div>
 
-                  <td className="py-3.5 px-4 max-w-md">
-                    <div className="font-medium text-slate-200 truncate font-mono text-xs">
-                      {getRepoName(task.repository_url)}
-                    </div>
-                    <div className="text-mist-400 text-[11px] truncate mt-0.5 font-sans">
-                      {task.user_instruction}
-                    </div>
-                  </td>
+              <div className="flex items-center gap-2.5 flex-wrap shrink-0">
+                <StatusBadge status={task.status} size="sm" />
+                <StatusBadge phase={task.current_phase} size="sm" />
 
-                  <td className="py-3.5 px-4 whitespace-nowrap">
-                    <StatusBadge status={task.status} size="sm" />
-                  </td>
+                {task.pull_request_url ? (
+                  <a
+                    href={task.pull_request_url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    onClick={(e) => e.stopPropagation()}
+                    className="inline-flex items-center gap-1.5 text-[13px] px-2.5 py-1 rounded-full bg-success/15 text-success border border-success/35 hover:bg-success/25 transition-colors font-mono focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+                  >
+                    <span>PR</span>
+                    <ExternalLink className="w-3.5 h-3.5" />
+                  </a>
+                ) : task.commit_sha ? (
+                  <span className="inline-flex items-center text-[13px] px-2.5 py-1 rounded-full bg-white/[0.07] text-muted border border-hairline font-mono">
+                    {task.commit_sha.substring(0, 7)}
+                  </span>
+                ) : null}
 
-                  <td className="py-3.5 px-4 whitespace-nowrap">
-                    <StatusBadge phase={task.current_phase} size="sm" />
-                  </td>
-
-                  <td className="py-3.5 px-4 whitespace-nowrap">
-                    <div className="flex items-center gap-2">
-                      {task.pull_request_url ? (
-                        <a
-                          href={task.pull_request_url}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          onClick={(e) => e.stopPropagation()}
-                          className="inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded bg-emerald-950/50 text-emerald-300 border border-emerald-700/60 hover:bg-emerald-900/60 transition-colors shadow-sm"
-                        >
-                          <GitPullRequest className="w-3 h-3 text-emerald-400" />
-                          <span>PR Created</span>
-                          <ExternalLink className="w-2.5 h-2.5 text-emerald-400/80" />
-                        </a>
-                      ) : task.commit_sha ? (
-                        <span className="inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded bg-white/[0.04] text-mist-300 font-mono border border-white/[0.06]">
-                          <GitBranch className="w-3 h-3 text-copper-400" />
-                          <span>{task.commit_sha.substring(0, 7)}</span>
-                        </span>
-                      ) : (
-                        <span className="text-mist-600 text-[11px] font-mono">—</span>
-                      )}
-                    </div>
-                  </td>
-
-                  <td className="py-3.5 px-4 text-mist-400 whitespace-nowrap text-[11px] font-mono">
-                    {formatDate(task.created_at)}
-                  </td>
-
-                  <td className="py-3.5 px-4 text-right whitespace-nowrap">
-                    <button
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onSelectTask(task.id);
-                      }}
-                      className="text-xs px-2.5 py-1 rounded-lg bg-white/[0.04] text-mist-300 group-hover:bg-[#d9825b] group-hover:text-white border border-white/[0.08] group-hover:border-copper-400/50 transition-all font-mono"
-                    >
-                      Inspect
-                    </button>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
+                <span className="text-[13px] font-mono text-muted">
+                  {formatDate(task.created_at)}
+                </span>
+              </div>
+            </div>
+          ))}
         </div>
       )}
-    </div>
+    </GlassPanel>
   );
 };

@@ -3,6 +3,7 @@
  */
 
 import { useState, useEffect, useCallback } from 'react';
+import { IS_DEMO_ONLY } from '../api/client';
 import { listTasks } from '../api/tasks';
 import type { TaskResponse } from '../types/task';
 
@@ -12,6 +13,10 @@ export function useTaskList(autoRefresh: boolean = true, refreshIntervalMs: numb
   const [error, setError] = useState<string | null>(null);
 
   const fetchTasks = useCallback(async () => {
+    if (IS_DEMO_ONLY) {
+      setLoading(false);
+      return;
+    }
     try {
       const data = await listTasks(50, 0);
       setTasks(data);
@@ -25,6 +30,10 @@ export function useTaskList(autoRefresh: boolean = true, refreshIntervalMs: numb
   }, []);
 
   useEffect(() => {
+    if (IS_DEMO_ONLY) {
+      setLoading(false);
+      return;
+    }
     fetchTasks();
 
     if (!autoRefresh) return;

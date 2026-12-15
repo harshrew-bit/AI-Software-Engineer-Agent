@@ -1,34 +1,41 @@
 import React, { useState } from 'react';
-import {
-  GitFork,
-  GitBranch,
-  GitPullRequest,
-  ExternalLink,
-  Ban,
-  Clock,
-  RotateCw,
-  Copy,
-  Check,
-  Terminal,
-} from 'lucide-react';
+import { Check, Copy, ExternalLink, RotateCw } from 'lucide-react';
 import { StatusBadge } from '../common/StatusBadge';
+import { Button, GlassPanel, Modal, useToast } from '../ui';
 import type { TaskDetailResponse } from '../../types/task';
+import type { StreamStatus } from '../../hooks/useTaskDetail';
 
 interface TaskHeaderProps {
   task: TaskDetailResponse;
+  streamStatus?: StreamStatus;
   onRefresh: () => void;
-  onCancel: () => void;
+  onCancel: () => Promise<void> | void;
   actionLoading?: boolean;
+}
+
+function formatRepoLabel(repoUrl: string): string {
+  try {
+    const parsed = new URL(repoUrl);
+    return parsed.pathname.replace(/^\/+|\/+$/g, '').replace(/\.git$/, '') || repoUrl;
+  } catch {
+    return repoUrl;
+  }
 }
 
 export const TaskHeader: React.FC<TaskHeaderProps> = ({
   task,
+  streamStatus = 'disconnected',
   onRefresh,
   onCancel,
   actionLoading = false,
 }) => {
   const [copiedId, setCopiedId] = useState<boolean>(false);
-  const isRunning = task.status === 'running' || task.status === 'pending';
+  const [confirmOpen, setConfirmOpen] = useState<boolean>(false);
+  const { toast } = useToast();
+
+  const isCancellable = ['pending', 'running', 'paused_for_approval'].includes(task.status);
+  const isFinished = ['completed', 'failed', 'cancelled'].includes(task.status);
+  const repoLabel = formatRepoLabel(task.repository_url);
 
   const copyTaskId = async () => {
     try {
@@ -40,135 +47,178 @@ export const TaskHeader: React.FC<TaskHeaderProps> = ({
     }
   };
 
+  const handleConfirmCancel = async () => {
+    try {
+      await onCancel();
+      setConfirmOpen(false);
+      toast({
+        variant: 'neutral',
+        title: 'Cancellation requested',
+        description: 'The agent run is stopping cleanly.',
+      });
+    } catch (err: any) {
+      toast({
+        variant: 'error',
+        title: 'Unable to cancel run',
+        description: err?.message || 'An unexpected error occurred.',
+      });
+    }
+  };
+
   return (
-    <div className="glass-panel p-6 relative overflow-hidden">
-      {/* Top subtle warm champagne highlight */}
-      <div className="absolute top-0 left-0 right-0 h-px bg-gradient-to-r from-transparent via-champagne-300/30 to-transparent pointer-events-none" />
+    <>
+      <GlassPanel className="p-5 sm:p-6">
+        <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4 pb-5 border-b border-hairline">
+          <div className="flex flex-wrap items-center gap-2.5 min-w-0">
+            <StatusBadge status={task.status} size="md" />
 
-      {/* Top Bar: Task ID, Status & Primary Actions */}
-      <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4 pb-4 border-b border-white/[0.06]">
-        <div className="flex flex-wrap items-center gap-3">
-          <div className="flex items-center gap-1.5 bg-midnight-950/80 px-3 py-1 rounded-xl border border-white/[0.08] shadow-inner-copper">
-            <Terminal className="w-3.5 h-3.5 text-copper-400" />
-            <span className="font-mono text-xs md:text-sm font-bold text-champagne-200">
-              {task.id}
-            </span>
-            <button
-              onClick={copyTaskId}
-              className="p-1 text-mist-400 hover:text-white transition-colors"
-              title="Copy Task ID"
-            >
-              {copiedId ? (
-                <Check className="w-3 h-3 text-emerald-400" />
-              ) : (
-                <Copy className="w-3 h-3" />
-              )}
-            </button>
-          </div>
+            <div className="flex items-center gap-2 bg-surface-code px-3 py-1.5 rounded-full border border-hairline max-w-full min-w-0">
+              <span className="font-mono text-[13px] text-ink truncate" title={task.id}>
+                {task.id}
+              </span>
+              <button
+                type="button"
+                onClick={copyTaskId}
+                className="p-1 text-muted hover:text-ink transition-colors rounded shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+                title="Copy Task ID"
+                aria-label="Copy Task ID"
+              >
+                {copiedId ? (
+                  <Check className="w-3.5 h-3.5 text-success" />
+                ) : (
+                  <Copy className="w-3.5 h-3.5" />
+                )}
+              </button>
+            </div>
 
-          <StatusBadge status={task.status} size="md" />
-          <StatusBadge phase={task.current_phase} size="md" />
-
-          {task.retry_count > 0 && (
-            <span className="text-[11px] font-mono px-2 py-0.5 rounded-full bg-amber-950/40 text-amber-300 border border-amber-700/50">
-              Retry Cycle #{task.retry_count}
-            </span>
-          )}
-        </div>
-
-        {/* Action Controls */}
-        <div className="flex items-center gap-2">
-          {task.pull_request_url && (
-            <a
-              href={task.pull_request_url}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="px-3.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold flex items-center gap-1.5 shadow-lg shadow-emerald-950/60 border border-emerald-400/40 transition-all group"
-            >
-              <GitPullRequest className="w-3.5 h-3.5 text-white" />
-              <span>Inspect Pull Request</span>
-              <ExternalLink className="w-3 h-3 group-hover:translate-x-0.5 transition-transform" />
-            </a>
-          )}
-
-          {isRunning && (
-            <button
-              onClick={onCancel}
-              disabled={actionLoading}
-              className="px-3 py-1.5 rounded-xl bg-white/[0.04] hover:bg-rose-950 hover:text-rose-300 hover:border-rose-800/80 border border-white/[0.08] text-mist-300 text-xs font-medium flex items-center gap-1.5 transition-all shadow-sm disabled:opacity-50"
-              title="Cancel running task execution"
-            >
-              <Ban className="w-3.5 h-3.5 text-rose-400" />
-              <span>Abort Run</span>
-            </button>
-          )}
-
-          <button
-            onClick={onRefresh}
-            className="p-2 rounded-xl bg-white/[0.04] border border-white/[0.08] text-mist-300 hover:text-white hover:bg-white/[0.08] transition-all shadow-sm"
-            title="Refresh status & telemetry"
-          >
-            <RotateCw className="w-4 h-4" />
-          </button>
-        </div>
-      </div>
-
-      {/* Grid: Target Repo & Branch Topology */}
-      <div className="mt-4 grid grid-cols-1 md:grid-cols-2 gap-4">
-        <div className="p-3.5 rounded-xl bg-white/[0.03] border border-white/[0.06]">
-          <span className="text-[10px] font-mono font-medium text-mist-400 uppercase tracking-widest block mb-1">
-            Target Repository
-          </span>
-          <a
-            href={task.repository_url}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="text-xs font-mono text-champagne-300 hover:underline flex items-center gap-1.5 truncate group"
-          >
-            <GitFork className="w-3.5 h-3.5 text-copper-400 flex-shrink-0" />
-            <span className="truncate">{task.repository_url}</span>
-            <ExternalLink className="w-3 h-3 flex-shrink-0 opacity-60 group-hover:opacity-100" />
-          </a>
-        </div>
-
-        <div className="p-3.5 rounded-xl bg-white/[0.03] border border-white/[0.06]">
-          <span className="text-[10px] font-mono font-medium text-mist-400 uppercase tracking-widest block mb-1">
-            Git Topology &amp; Commit
-          </span>
-          <div className="flex items-center gap-3 text-xs font-mono text-mist-300 flex-wrap">
-            <span className="flex items-center gap-1.5">
-              <GitBranch className="w-3.5 h-3.5 text-copper-400" />
-              <span className="text-mist-400">{task.base_branch}</span>
-              <span className="text-mist-600">&rarr;</span>
-              <span className="text-icy-300">{task.working_branch}</span>
-            </span>
-            {task.commit_sha && (
-              <span className="px-1.5 py-0.5 rounded bg-graphite-900 border border-white/[0.08] text-[11px] text-emerald-300">
-                {task.commit_sha.substring(0, 7)}
+            {!isFinished && streamStatus === 'reconnecting' && (
+              <span className="text-[13px] font-mono text-muted">
+                Reconnecting...
               </span>
             )}
           </div>
-        </div>
-      </div>
 
-      {/* User Instruction Block */}
-      <div className="mt-4 pt-3 border-t border-white/[0.06]">
-        <span className="text-[10px] font-mono font-medium text-mist-500 uppercase tracking-widest block mb-1.5">
-          Execution Prompt &amp; Specification
-        </span>
-        <div className="text-xs text-slate-200 bg-[#070a11] p-3.5 rounded-lg border border-white/[0.06] leading-relaxed font-sans select-text shadow-inner-glow">
-          {task.user_instruction}
-        </div>
-      </div>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {task.pull_request_url && (
+              <a
+                href={task.pull_request_url}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 h-9 px-3.5 rounded-lg bg-success/15 hover:bg-success/25 text-success text-[13px] font-medium border border-success/35 transition-colors duration-200 ease-titanium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+              >
+                <span>View Pull Request</span>
+                <ExternalLink className="w-3.5 h-3.5" />
+              </a>
+            )}
 
-      {/* Timestamps */}
-      <div className="mt-3 flex items-center justify-between text-[11px] text-mist-500 font-mono">
-        <span className="flex items-center gap-1.5">
-          <Clock className="w-3 h-3 text-mist-600" />
-          <span>Initialized: {new Date(task.created_at).toLocaleString()}</span>
-        </span>
-        <span>Telemetry Synced: {new Date(task.updated_at).toLocaleTimeString()}</span>
-      </div>
-    </div>
+            {isCancellable && (
+              <Button
+                variant="danger"
+                size="sm"
+                onClick={() => setConfirmOpen(true)}
+                disabled={actionLoading}
+              >
+                Cancel
+              </Button>
+            )}
+
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={onRefresh}
+              title="Refresh task state"
+              aria-label="Refresh task state"
+            >
+              <RotateCw className="w-3.5 h-3.5" />
+              <span>Refresh</span>
+            </Button>
+          </div>
+        </div>
+
+        <div className="mt-5 grid grid-cols-1 md:grid-cols-2 gap-3.5">
+          <div className="p-3.5 rounded-xl bg-white/[0.04] border border-hairline min-w-0">
+            <span className="text-[13px] font-mono text-muted uppercase tracking-wider block mb-1">
+              Repository
+            </span>
+            <a
+              href={task.repository_url}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="text-[14px] font-mono text-accent hover:underline inline-flex items-center gap-1.5 max-w-full group rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+              title={task.repository_url}
+            >
+              <span className="truncate">{repoLabel}</span>
+              <ExternalLink className="w-3.5 h-3.5 shrink-0" />
+            </a>
+          </div>
+
+          <div className="p-3.5 rounded-xl bg-white/[0.04] border border-hairline min-w-0">
+            <span className="text-[13px] font-mono text-muted uppercase tracking-wider block mb-1">
+              Branches
+            </span>
+            <div className="flex items-center gap-2.5 text-[14px] font-mono text-muted flex-wrap min-w-0">
+              <span className="inline-flex items-center gap-1.5 min-w-0 max-w-full">
+                <span className="truncate">{task.base_branch}</span>
+                <span aria-hidden="true">-&gt;</span>
+                <span className="text-ink truncate">{task.working_branch}</span>
+              </span>
+              {task.commit_sha && (
+                <span className="px-2 py-0.5 rounded bg-surface-code border border-hairline text-[13px] text-success">
+                  {task.commit_sha.substring(0, 7)}
+                </span>
+              )}
+            </div>
+          </div>
+        </div>
+
+        <div className="mt-4">
+          <span className="text-[13px] font-mono text-muted uppercase tracking-wider block mb-1.5">
+            Instruction
+          </span>
+          <div className="glass-surface-code p-4 text-[15px] text-ink leading-relaxed whitespace-pre-wrap select-text break-words">
+            {task.user_instruction}
+          </div>
+        </div>
+
+        <div className="mt-4 pt-3 border-t border-hairline flex flex-wrap items-center justify-between gap-2 text-[13px] text-muted font-mono">
+          <span>Started {new Date(task.created_at).toLocaleString()}</span>
+          <span>Updated {new Date(task.updated_at).toLocaleTimeString()}</span>
+        </div>
+      </GlassPanel>
+
+      <Modal
+        open={confirmOpen}
+        onClose={() => !actionLoading && setConfirmOpen(false)}
+        title="Cancel this run?"
+        description="This stops agent execution and discards any unfinished work in the sandbox."
+        footer={
+          <>
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => setConfirmOpen(false)}
+              disabled={actionLoading}
+            >
+              Keep running
+            </Button>
+            <Button
+              variant="danger"
+              size="sm"
+              loading={actionLoading}
+              onClick={handleConfirmCancel}
+            >
+              Cancel run
+            </Button>
+          </>
+        }
+      >
+        <div className="glass-surface-code p-3.5 text-[13px] font-mono text-muted space-y-1">
+          <div className="text-ink truncate">{repoLabel}</div>
+          <div className="truncate">
+            {task.base_branch} -&gt; {task.working_branch}
+          </div>
+        </div>
+      </Modal>
+    </>
   );
 };

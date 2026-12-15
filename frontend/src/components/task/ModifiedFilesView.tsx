@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
-import { FileCode2, GitCompare, FilePlus, Loader2, Copy, Check } from 'lucide-react';
+import { Check, Copy, Loader2 } from 'lucide-react';
 import { CodeBlock } from '../common/CodeBlock';
+import { Badge, GlassPanel } from '../ui';
 
 interface ModifiedFilesViewProps {
   modifiedFiles: string[];
@@ -31,63 +32,49 @@ export const ModifiedFilesView: React.FC<ModifiedFilesViewProps> = ({
 
   if (!hasFiles && !hasDiff) {
     return (
-      <div className="glass-panel p-8 text-center">
-        <div className="w-12 h-12 rounded-xl bg-graphite-900 border border-white/[0.06] flex items-center justify-center mx-auto mb-3 text-mist-500">
-          <FileCode2 className="w-6 h-6" />
-        </div>
-        <h4 className="text-sm font-semibold text-slate-200">No Modified Files Registered</h4>
-        <p className="text-xs text-mist-400 mt-1 max-w-sm mx-auto">
-          Files edited or created by the agent during implementation will be displayed here with unified git diffs.
+      <GlassPanel className="p-8 text-center space-y-1.5">
+        <h4 className="text-[15px] font-semibold text-ink">No modified files yet</h4>
+        <p className="text-[14px] text-muted max-w-sm mx-auto leading-relaxed">
+          Files edited or created during the run will appear here with unified git diffs.
         </p>
-      </div>
+      </GlassPanel>
     );
   }
 
   return (
-    <div className="glass-panel p-6 relative overflow-hidden">
-      {/* Top subtle warm champagne highlight */}
-      <div className="absolute top-0 left-0 right-0 h-px bg-gradient-to-r from-transparent via-champagne-300/30 to-transparent pointer-events-none" />
-
-      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 mb-5 pb-4 border-b border-white/[0.06]">
-        <div>
-          <div className="flex items-center gap-2">
-            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400"></span>
-            <span className="text-[10px] font-mono text-mist-400 uppercase tracking-widest">
-              Workspace Diffs
-            </span>
-          </div>
-          <h3 className="text-sm md:text-base font-bold text-white flex items-center gap-2 mt-0.5">
-            <FileCode2 className="w-4 h-4 text-emerald-400" />
-            <span>Repository Modifications</span>
-            <span className="text-xs font-mono px-2.5 py-0.5 rounded-full bg-white/[0.04] border border-white/[0.08] text-champagne-200">
-              {modifiedFiles.length} {modifiedFiles.length === 1 ? 'file' : 'files'}
-            </span>
+    <GlassPanel className="p-5 sm:p-6">
+      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 mb-5 pb-4 border-b border-hairline">
+        <div className="flex items-center gap-2.5 flex-wrap">
+          <h3 className="text-[15px] font-semibold text-ink tracking-tight">
+            Changes
           </h3>
+          <Badge variant="neutral" size="sm" mono>
+            {modifiedFiles.length} {modifiedFiles.length === 1 ? 'file' : 'files'}
+          </Badge>
         </div>
 
-        {/* View Toggle Tabs */}
-        <div className="flex items-center gap-1 bg-midnight-950/80 p-1 rounded-xl border border-white/[0.08] text-xs font-mono">
+        <div className="inline-flex items-center gap-1 bg-surface-code p-1 rounded-xl border border-hairline text-[13px] font-mono self-start sm:self-auto">
           <button
+            type="button"
             onClick={() => setActiveTab('diff')}
-            className={`px-3 py-1.5 rounded-lg font-medium transition-all flex items-center gap-1.5 ${
+            className={`px-3 py-1.5 rounded-lg font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent ${
               activeTab === 'diff'
-                ? 'bg-white/[0.08] text-white shadow-sm border border-copper-400/40 font-semibold shadow-inner-copper'
-                : 'text-mist-400 hover:text-slate-200'
+                ? 'bg-white/[0.12] text-ink border border-hairline-strong'
+                : 'text-muted hover:text-ink border border-transparent'
             }`}
           >
-            <GitCompare className="w-3.5 h-3.5 text-copper-400" />
-            <span>Unified Diff</span>
+            Unified Diff
           </button>
           <button
+            type="button"
             onClick={() => setActiveTab('files')}
-            className={`px-3 py-1.5 rounded-lg font-medium transition-all flex items-center gap-1.5 ${
+            className={`px-3 py-1.5 rounded-lg font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent ${
               activeTab === 'files'
-                ? 'bg-white/[0.08] text-white shadow-sm border border-copper-400/40 font-semibold shadow-inner-copper'
-                : 'text-mist-400 hover:text-slate-200'
+                ? 'bg-white/[0.12] text-ink border border-hairline-strong'
+                : 'text-muted hover:text-ink border border-transparent'
             }`}
           >
-            <FilePlus className="w-3.5 h-3.5 text-emerald-400" />
-            <span>File List ({modifiedFiles.length})</span>
+            Files ({modifiedFiles.length})
           </button>
         </div>
       </div>
@@ -95,20 +82,20 @@ export const ModifiedFilesView: React.FC<ModifiedFilesViewProps> = ({
       {activeTab === 'diff' ? (
         <div>
           {diffLoading ? (
-            <div className="p-12 text-center text-mist-400 text-xs flex items-center justify-center gap-2 font-mono">
-              <Loader2 className="w-4 h-4 animate-spin text-copper-400" />
-              <span>Fetching unified git diff stream...</span>
+            <div className="p-10 text-center text-muted text-[14px] flex items-center justify-center gap-2 font-mono">
+              <Loader2 className="w-4 h-4 animate-spin text-accent" />
+              <span>Loading unified git diff...</span>
             </div>
           ) : hasDiff ? (
             <CodeBlock
               code={diff}
               language="diff"
               maxHeight="max-h-[32rem]"
-              title="git diff --staged"
+              title="git diff"
             />
           ) : (
-            <div className="p-8 text-center text-mist-500 text-xs italic font-mono">
-              No active diff currently staged in the workspace.
+            <div className="p-8 text-center text-muted text-[14px] font-mono">
+              No active diff staged in the workspace.
             </div>
           )}
         </div>
@@ -117,28 +104,29 @@ export const ModifiedFilesView: React.FC<ModifiedFilesViewProps> = ({
           {modifiedFiles.map((file, idx) => (
             <div
               key={idx}
-              className="p-3 rounded-lg bg-[#070a11] border border-white/[0.06] flex items-center justify-between gap-3 font-mono text-xs text-slate-200 group hover:border-white/[0.12] transition-colors"
+              className="glass-surface-code p-3.5 flex items-center justify-between gap-3 font-mono text-[13px] text-ink"
             >
-              <div className="flex items-center gap-2.5 min-w-0">
-                <FilePlus className="w-4 h-4 text-emerald-400 flex-shrink-0" />
-                <span className="truncate">{file}</span>
-              </div>
+              <span className="truncate min-w-0">{file}</span>
 
               <button
+                type="button"
                 onClick={() => handleCopyPath(file)}
-                className="p-1 text-mist-500 hover:text-white transition-colors flex-shrink-0"
-                title="Copy relative file path"
+                className="p-1.5 rounded text-muted hover:text-ink transition-colors shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+                title="Copy file path"
+                aria-label={`Copy path ${file}`}
               >
                 {copiedFile === file ? (
-                  <Check className="w-3.5 h-3.5 text-emerald-400" />
+                  <Check className="w-4 h-4 text-success" />
                 ) : (
-                  <Copy className="w-3.5 h-3.5 opacity-60 group-hover:opacity-100" />
+                  <Copy className="w-4 h-4" />
                 )}
               </button>
             </div>
           ))}
         </div>
       )}
-    </div>
+    </GlassPanel>
   );
 };
+
+export default ModifiedFilesView;
